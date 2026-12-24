@@ -1,0 +1,81 @@
+# Krikbuzz Live
+
+A real-time cricket match platform built with React, Vite, Node.js, and Express.
+
+> **Current status:** Milestone 1 (Backend Foundation) — basic Express server with CORS, JSON parsing, environment variable support, and a `/api/health` endpoint. Authentication, MongoDB, WebSockets, and AI features are planned for upcoming milestones.
+
+## Project Structure
+
+```text
+krikbuzz/
+├── client/          # React + Vite frontend
+├── server/          # Node.js + Express backend
+│   ├── server.js    # Main Express server entry point
+│   └── package.json
+├── .env.example     # Environment variable template
+├── .gitignore       # Files excluded from Git
+└── README.md
+```
+
+## Prerequisites
+
+- [Node.js](https://nodejs.org/) (v18 or later recommended)
+- `npm` (included with Node.js)
+
+## Environment Setup
+
+1. Copy `.env.example` to `.env` in the root folder (`krikbuzz/`):
+   - **PowerShell (Windows):**
+     ```powershell
+     Copy-Item .env.example .env
+     ```
+   - **macOS / Linux:**
+     ```bash
+     cp .env.example .env
+     ```
+2. Update the values in `.env` as needed (do not commit `.env` to Git).
+
+If `.env` is not created yet, the backend defaults to port `5000`.
+
+## Running the Backend
+
+Open a terminal in the `server/` directory:
+
+```bash
+cd server
+```
+
+- **Development mode (auto-restarts on file changes with nodemon):**
+  ```bash
+  npm run dev
+  ```
+- **Production / standard mode:**
+  ```bash
+  npm start
+  ```
+
+Verify the server is running by opening or requesting:
+
+```text
+http://localhost:5000/api/health
+```
+
+Expected response (`200 OK`):
+
+```json
+{
+  "status": "ok",
+  "message": "Krikbuzz Live backend is running!"
+}
+```
+
+## Running the Frontend
+
+Open a separate terminal in the `client/` directory:
+
+```bash
+cd client
+npm run dev
+```
+
+Vite will print the local URL (typically `http://localhost:5173`) where you can view the React app.
