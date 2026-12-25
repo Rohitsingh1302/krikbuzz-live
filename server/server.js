@@ -8,6 +8,7 @@ const dotenv = require('dotenv');
 dotenv.config({ path: path.resolve(__dirname, '../.env') });
 
 const { connectDB } = require('./config/db');
+const { getJwtConfig } = require('./config/jwt');
 
 // Load all Mongoose models so schemas and indexes are registered at startup
 require('./models/User');
@@ -15,6 +16,8 @@ const Match = require('./models/Match');
 require('./models/Ball');
 require('./models/Prediction');
 require('./models/ChatMessage');
+
+const authRoutes = require('./routes/authRoutes');
 
 // Create the Express application
 const app = express();
@@ -31,6 +34,29 @@ const PORT = process.env.PORT || 5000;
 // Health-check route to verify the backend server is up and responding
 app.get('/api/health', (req, res) => {
   res.status(200).json({ status: 'ok' });
+});
+
+// Phase 2 authentication routes
+app.use('/api/auth', authRoutes);
+
+// Handle malformed JSON request bodies without leaking stack traces
+app.use((err, req, res, next) => {
+  if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+    return res.status(400).json({
+      success: false,
+      message: 'Invalid JSON request body.',
+    });
+  }
+  return next(err);
+});
+
+// Fallback error handler (never exposes stack traces or internal details)
+app.use((err, req, res, next) => {
+  console.error('Unhandled server error:', err.message);
+  return res.status(500).json({
+    success: false,
+    message: 'Internal server error.',
+  });
 });
 
 // Ensure one demo match with ID "demo" exists without creating duplicates on restart
@@ -64,19 +90,24 @@ async function ensureDemoMatch() {
   console.log(`Demo match ready (id: ${demoMatch._id}).`);
 }
 
-// Connect to MongoDB, ensure the demo match exists, then start the HTTP server
+// Validate config, connect to MongoDB, ensure demo match exists, then start listening
 async function startServer() {
   try {
+    getJwtConfig();
     await connectDB();
     await ensureDemoMatch();
 
-    app.listen(PORT, () => {
+    return app.listen(PORT, () => {
       console.log(`Krikbuzz Live backend server is listening on http://localhost:${PORT}`);
     });
   } catch (err) {
-    console.error('Server failed to start. Fix the error above and try again.');
+    console.error('Server failed to start:', err.message);
     process.exit(1);
   }
 }
 
-startServer();
+if (require.main === module) {
+  startServer();
+}
+
+module.exports = { app, startServer, ensureDemoMatch };
