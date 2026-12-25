@@ -6,6 +6,7 @@ const {
   formatOversNumber,
   buildScoreboard,
 } = require('./scoring');
+const { scoreOverPredictions, getMatchLeaderboard } = require('./predictions');
 
 const MAX_WICKETS = 10;
 const MAX_LEGAL_BALLS_T20 = 120; // 20 overs
@@ -31,10 +32,16 @@ function withMatchLock(matchId, task) {
 
 // Registered listeners notified AFTER a delivery is committed to MongoDB
 const deliveryListeners = new Set();
+const leaderboardListeners = new Set();
 
 function onDelivery(listener) {
   deliveryListeners.add(listener);
   return () => deliveryListeners.delete(listener);
+}
+
+function onLeaderboardUpdate(listener) {
+  leaderboardListeners.add(listener);
+  return () => leaderboardListeners.delete(listener);
 }
 
 function emitDelivery(event) {
@@ -44,6 +51,16 @@ function emitDelivery(event) {
     } catch (err) {
       // A failed broadcast/listener must never corrupt persisted match state
       console.error('Delivery listener error:', err.message);
+    }
+  }
+}
+
+function emitLeaderboardUpdate(event) {
+  for (const listener of leaderboardListeners) {
+    try {
+      listener(event);
+    } catch (err) {
+      console.error('Leaderboard listener error:', err.message);
     }
   }
 }
@@ -239,6 +256,39 @@ async function recordDelivery(matchId, rawInput) {
   };
   emitDelivery(event);
 
+  // Score predictions if a legal over just completed (isolated from ball persistence)
+  if (
+    result.ball.isLegalDelivery &&
+    result.scoreboard.totalLegalBalls > 0 &&
+    result.scoreboard.totalLegalBalls % 6 === 0
+  ) {
+    const completedOver = result.scoreboard.totalLegalBalls / 6 - 1;
+    try {
+      const scoring = await scoreOverPredictions({
+        matchId: result.ball.matchId,
+        cycle: result.ball.cycle || 1,
+        innings: result.ball.innings,
+        over: completedOver,
+      });
+
+      if (scoring.scoredCount > 0) {
+        const leaderboard = await getMatchLeaderboard(result.ball.matchId);
+        emitLeaderboardUpdate({
+          type: 'leaderboard_update',
+          matchId: result.ball.matchId,
+          cycle: result.ball.cycle || 1,
+          innings: result.ball.innings,
+          over: completedOver,
+          actualRuns: scoring.actualRuns,
+          actualBucket: scoring.actualBucket,
+          leaderboard,
+        });
+      }
+    } catch (err) {
+      console.error('Prediction scoring error:', err.message);
+    }
+  }
+
   return result;
 }
 
@@ -316,4 +366,5 @@ module.exports = {
   getMatchScoreboard,
   getDeliveriesSince,
   onDelivery,
+  onLeaderboardUpdate,
 };

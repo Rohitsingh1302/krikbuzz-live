@@ -4,7 +4,7 @@ const mongoose = require('mongoose');
 const User = require('../models/User');
 const { getJwtConfig } = require('../config/jwt');
 const { formatSafeUser } = require('../utils/auth');
-const { getDeliveriesSince, onDelivery } = require('../engine/matchEngine');
+const { getDeliveriesSince, onDelivery, onLeaderboardUpdate } = require('../engine/matchEngine');
 
 const MAX_BUFFERED_BYTES = 1024 * 1024; // 1 MB backpressure guard for slow clients
 const HEARTBEAT_INTERVAL_MS = 30000;
@@ -260,6 +260,32 @@ function attachLiveWebSocketServer(httpServer) {
     }
   });
 
+  // Broadcast leaderboard updates to live (non-replaying) clients in the match room
+  const unsubscribeLeaderboard = onLeaderboardUpdate((event) => {
+    const room = matchRooms.get(event.matchId);
+    if (!room || room.size === 0) return;
+
+    const serialized = JSON.stringify(event);
+    for (const client of Array.from(room)) {
+      if (client.ws.readyState !== WebSocket.OPEN) {
+        removeClientFromRoom(client);
+        continue;
+      }
+      if (client.replaying) {
+        continue;
+      }
+      const ok = safeSend(client, serialized);
+      if (!ok) {
+        removeClientFromRoom(client);
+        try {
+          client.ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
   wss.on('connection', async (ws, req) => {
     const client = {
       ws,
@@ -350,6 +376,7 @@ function attachLiveWebSocketServer(httpServer) {
   wss.on('close', () => {
     clearInterval(heartbeatTimer);
     unsubscribeEngine();
+    unsubscribeLeaderboard();
     matchRooms.clear();
   });
 

@@ -15,11 +15,17 @@ const {
   stopSimulator,
   isSimulatorRunning,
 } = require('../engine/simulator');
+const {
+  PredictionError,
+  submitPrediction,
+  getUserPredictions,
+  getMatchLeaderboard,
+} = require('../engine/predictions');
 
 const router = express.Router();
 
 function handleMatchError(res, err) {
-  if (err instanceof MatchEngineError) {
+  if (err instanceof MatchEngineError || err instanceof PredictionError) {
     return res.status(err.statusCode).json({
       success: false,
       message: err.message,
@@ -179,5 +185,53 @@ async function handleSimulateBall(req, res) {
 
 router.post('/:matchId/simulate', requireAuth, requireRole('admin'), handleSimulateBall);
 router.post('/:matchId/simulate-ball', requireAuth, requireRole('admin'), handleSimulateBall);
+
+// POST /api/matches/:matchId/predictions — Fan only: submit an over prediction
+router.post('/:matchId/predictions', requireAuth, requireRole('fan'), async (req, res) => {
+  try {
+    const { innings, over, bucket } = req.body || {};
+    const prediction = await submitPrediction({
+      matchId: req.params.matchId,
+      userId: req.user.id,
+      innings,
+      over,
+      bucket,
+    });
+
+    return res.status(201).json({
+      success: true,
+      prediction,
+    });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
+
+// GET /api/matches/:matchId/predictions/me — Authenticated user's predictions for this match
+router.get('/:matchId/predictions/me', requireAuth, async (req, res) => {
+  try {
+    const predictions = await getUserPredictions(req.params.matchId, req.user.id);
+    return res.status(200).json({
+      success: true,
+      predictions,
+    });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
+
+// GET /api/matches/:matchId/leaderboard — Match prediction leaderboard
+router.get('/:matchId/leaderboard', async (req, res) => {
+  try {
+    const leaderboard = await getMatchLeaderboard(req.params.matchId);
+    return res.status(200).json({
+      success: true,
+      matchId: req.params.matchId,
+      leaderboard,
+    });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
 
 module.exports = router;

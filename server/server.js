@@ -15,7 +15,7 @@ const { getJwtConfig } = require('./config/jwt');
 require('./models/User');
 const Match = require('./models/Match');
 require('./models/Ball');
-require('./models/Prediction');
+const Prediction = require('./models/Prediction');
 require('./models/ChatMessage');
 
 const authRoutes = require('./routes/authRoutes');
@@ -102,6 +102,7 @@ async function startServer({ enableDemoSimulator = true, demoIntervalMs } = {}) 
   try {
     getJwtConfig();
     await connectDB();
+    await Prediction.syncIndexes();
     await ensureDemoMatch();
 
     const httpServer = http.createServer(app);
