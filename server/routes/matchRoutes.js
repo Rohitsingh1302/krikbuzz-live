@@ -8,6 +8,7 @@ const {
   listMatches,
   getMatchScoreboard,
   getDeliveriesSince,
+  emitChatMessage,
 } = require('../engine/matchEngine');
 const {
   simulateSingleDelivery,
@@ -21,11 +22,18 @@ const {
   getUserPredictions,
   getMatchLeaderboard,
 } = require('../engine/predictions');
+const { ChatError, createChatMessage } = require('../services/matchChat');
+const { AskMatchError, answerMatchQuestion } = require('../services/askMatch');
 
 const router = express.Router();
 
 function handleMatchError(res, err) {
-  if (err instanceof MatchEngineError || err instanceof PredictionError) {
+  if (
+    err instanceof MatchEngineError ||
+    err instanceof PredictionError ||
+    err instanceof ChatError ||
+    err instanceof AskMatchError
+  ) {
     return res.status(err.statusCode).json({
       success: false,
       message: err.message,
@@ -94,6 +102,57 @@ router.get('/:matchId/balls', async (req, res) => {
       scoreboard,
       balls,
     });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
+
+// POST /api/matches/:matchId/chat — Fan-only moderated match chat
+router.post('/:matchId/chat', requireAuth, requireRole('fan'), async (req, res) => {
+  const { text } = req.body || {};
+  if (typeof text !== 'string' || !text.trim() || text.trim().length > 500) {
+    return res.status(400).json({
+      success: false,
+      message: 'text must be a non-empty string of at most 500 characters.',
+    });
+  }
+
+  try {
+    const message = await createChatMessage({
+      matchId: req.params.matchId,
+      user: req.user,
+      text: text.trim(),
+    });
+    emitChatMessage({
+      type: 'chat_message',
+      ...message,
+    });
+    return res.status(201).json({
+      success: true,
+      message,
+    });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
+
+// POST /api/matches/:matchId/ask — Answer factual questions from stored match data
+router.post('/:matchId/ask', async (req, res) => {
+  const { question } = req.body || {};
+  if (
+    typeof question !== 'string' ||
+    !question.trim() ||
+    question.trim().length > 1000
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: 'question must be a non-empty string of at most 1000 characters.',
+    });
+  }
+
+  try {
+    const answer = await answerMatchQuestion(req.params.matchId, question.trim());
+    return res.status(200).json({ answer });
   } catch (err) {
     return handleMatchError(res, err);
   }

@@ -79,3 +79,19 @@ npm run dev
 ```
 
 Vite will print the local URL (typically `http://localhost:5173`) where you can view the React app.
+
+## Phase 5 — Fan Chat and Match AI
+
+Configure `GEMINI_API_KEY` in the project-root `.env` file to enable AI chat moderation
+and asynchronous ball commentary. Do not commit the key. If it is missing, chat returns
+HTTP 503 rather than accepting an unmoderated message; commentary failures are logged
+without interrupting ball persistence or live delivery.
+
+- `POST /api/matches/:id/chat` — authenticated fans submit `{ "text": "..." }`.
+  Accepted messages are stored and broadcast as WebSocket `chat_message` events.
+- `POST /api/matches/:id/ask` — submit `{ "question": "..." }`. Answers are derived
+  from stored match and ball records; unsupported or unavailable facts are reported
+  as unavailable rather than guessed.
+- WebSocket `commentary` events contain the match, innings, sequence number, and
+  generated line for a persisted ball. Existing `ball` and `leaderboard_update`
+  events are unchanged.

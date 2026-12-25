@@ -33,6 +33,8 @@ function withMatchLock(matchId, task) {
 // Registered listeners notified AFTER a delivery is committed to MongoDB
 const deliveryListeners = new Set();
 const leaderboardListeners = new Set();
+const chatMessageListeners = new Set();
+const commentaryListeners = new Set();
 
 function onDelivery(listener) {
   deliveryListeners.add(listener);
@@ -42,6 +44,16 @@ function onDelivery(listener) {
 function onLeaderboardUpdate(listener) {
   leaderboardListeners.add(listener);
   return () => leaderboardListeners.delete(listener);
+}
+
+function onChatMessage(listener) {
+  chatMessageListeners.add(listener);
+  return () => chatMessageListeners.delete(listener);
+}
+
+function onCommentary(listener) {
+  commentaryListeners.add(listener);
+  return () => commentaryListeners.delete(listener);
 }
 
 function emitDelivery(event) {
@@ -61,6 +73,26 @@ function emitLeaderboardUpdate(event) {
       listener(event);
     } catch (err) {
       console.error('Leaderboard listener error:', err.message);
+    }
+  }
+}
+
+function emitChatMessage(event) {
+  for (const listener of chatMessageListeners) {
+    try {
+      listener(event);
+    } catch (err) {
+      console.error('Chat message listener error:', err.message);
+    }
+  }
+}
+
+function emitCommentary(event) {
+  for (const listener of commentaryListeners) {
+    try {
+      listener(event);
+    } catch (err) {
+      console.error('Commentary listener error:', err.message);
     }
   }
 }
@@ -367,4 +399,8 @@ module.exports = {
   getDeliveriesSince,
   onDelivery,
   onLeaderboardUpdate,
+  onChatMessage,
+  emitChatMessage,
+  onCommentary,
+  emitCommentary,
 };

@@ -4,7 +4,15 @@ const mongoose = require('mongoose');
 const User = require('../models/User');
 const { getJwtConfig } = require('../config/jwt');
 const { formatSafeUser } = require('../utils/auth');
-const { getDeliveriesSince, onDelivery, onLeaderboardUpdate } = require('../engine/matchEngine');
+const {
+  getDeliveriesSince,
+  onDelivery,
+  onLeaderboardUpdate,
+  onChatMessage,
+  onCommentary,
+  emitCommentary,
+} = require('../engine/matchEngine');
+const { generateBallCommentary } = require('../services/gemini');
 
 const MAX_BUFFERED_BYTES = 1024 * 1024; // 1 MB backpressure guard for slow clients
 const HEARTBEAT_INTERVAL_MS = 30000;
@@ -108,6 +116,8 @@ function parseSubscriptionParams(rawMatchId, rawInnings, rawLastSeq) {
 function attachLiveWebSocketServer(httpServer) {
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
   const matchRooms = new Map(); // matchId -> Set<clientContext>
+  let closed = false;
+  let lastCommentaryError = null;
 
   function removeClientFromRoom(client) {
     if (!client.matchId) return;
@@ -221,6 +231,27 @@ function attachLiveWebSocketServer(httpServer) {
 
   // Subscribe to matchEngine committed deliveries and fan out to connected clients
   const unsubscribeEngine = onDelivery((event) => {
+    setImmediate(() => {
+      if (closed) return;
+      generateBallCommentary(event.ball)
+        .then((text) => {
+        lastCommentaryError = null;
+          emitCommentary({
+            type: 'commentary',
+            matchId: event.matchId,
+            innings: event.innings,
+            sequenceNumber: event.sequenceNumber,
+            text,
+          });
+        })
+        .catch((err) => {
+          if (lastCommentaryError !== err.message) {
+            console.error('Ball commentary generation failed:', err.message);
+            lastCommentaryError = err.message;
+          }
+        });
+    });
+
     const room = matchRooms.get(event.matchId);
     if (!room || room.size === 0) return;
 
@@ -282,6 +313,31 @@ function attachLiveWebSocketServer(httpServer) {
         } catch {
           // ignore
         }
+      }
+    }
+  });
+
+  const unsubscribeChat = onChatMessage((event) => {
+    const room = matchRooms.get(event.matchId);
+    if (!room) return;
+
+    const serialized = JSON.stringify(event);
+    for (const client of Array.from(room)) {
+      if (client.user?.role !== 'fan' || client.ws.readyState !== WebSocket.OPEN) {
+        continue;
+      }
+      safeSend(client, serialized);
+    }
+  });
+
+  const unsubscribeCommentary = onCommentary((event) => {
+    const room = matchRooms.get(event.matchId);
+    if (!room) return;
+
+    const serialized = JSON.stringify(event);
+    for (const client of Array.from(room)) {
+      if (client.ws.readyState === WebSocket.OPEN) {
+        safeSend(client, serialized);
       }
     }
   });
@@ -374,9 +430,12 @@ function attachLiveWebSocketServer(httpServer) {
   }
 
   wss.on('close', () => {
+    closed = true;
     clearInterval(heartbeatTimer);
     unsubscribeEngine();
     unsubscribeLeaderboard();
+    unsubscribeChat();
+    unsubscribeCommentary();
     matchRooms.clear();
   });
 
