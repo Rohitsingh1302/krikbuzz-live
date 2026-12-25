@@ -36,6 +36,11 @@ const matchSchema = new mongoose.Schema(
       max: 2,
       default: 1,
     },
+    cycle: {
+      type: Number,
+      min: 1,
+      default: 1,
+    },
     currentOver: {
       type: Number,
       min: 0,

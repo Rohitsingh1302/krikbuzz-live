@@ -145,6 +145,7 @@ function buildScoreboard(matchDoc) {
     name: matchDoc.name,
     teams: matchDoc.teams,
     status: matchDoc.status,
+    cycle: matchDoc.cycle || 1,
     currentInnings: matchDoc.currentInnings,
     currentOver: matchDoc.currentOver,
     oversDisplay: formatOversString(matchDoc.totalLegalBalls),

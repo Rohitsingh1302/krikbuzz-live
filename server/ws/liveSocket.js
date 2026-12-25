@@ -81,7 +81,7 @@ function parseSubscriptionParams(rawMatchId, rawInnings, rawLastSeq) {
     throw new Error('matchId is required.');
   }
 
-  let innings = 1;
+  let innings = null;
   if (rawInnings !== undefined && rawInnings !== null && rawInnings !== '') {
     const parsedInnings = Number(rawInnings);
     if (!Number.isInteger(parsedInnings) || (parsedInnings !== 1 && parsedInnings !== 2)) {
@@ -162,10 +162,12 @@ function attachLiveWebSocketServer(httpServer) {
       for (const ball of balls) {
         if (ball.sequenceNumber > client.lastSentSeq) {
           const ok = safeSend(client, {
-            type: 'ball_replay',
+            type: 'ball',
+            seq: ball.sequenceNumber,
             matchId,
-            innings,
+            innings: ball.innings,
             sequenceNumber: ball.sequenceNumber,
+            replayed: true,
             ball,
             scoreboard,
           });
@@ -191,7 +193,7 @@ function attachLiveWebSocketServer(httpServer) {
       client.buffer.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
       for (const liveEvent of client.buffer) {
         if (
-          liveEvent.innings === client.innings &&
+          (client.innings === null || liveEvent.innings === client.innings) &&
           liveEvent.sequenceNumber > client.lastSentSeq
         ) {
           const ok = safeSend(client, liveEvent);
@@ -231,7 +233,7 @@ function attachLiveWebSocketServer(httpServer) {
         continue;
       }
 
-      if (client.innings !== event.innings) {
+      if (client.innings !== null && client.innings !== event.innings) {
         continue;
       }
 
@@ -297,14 +299,18 @@ function attachLiveWebSocketServer(httpServer) {
       user: client.user,
     });
 
-    // Support immediate subscription via URL query params (?matchId=demo&innings=1&lastSeq=0)
+    // Support immediate subscription via URL query params (?matchId=demo&innings=1&since=0)
     const queryMatchId = urlObj.searchParams.get('matchId');
     if (queryMatchId !== null) {
+      const querySince =
+        urlObj.searchParams.get('since') !== null
+          ? urlObj.searchParams.get('since')
+          : urlObj.searchParams.get('lastSeq');
       await subscribeClient(
         client,
         queryMatchId,
         urlObj.searchParams.get('innings'),
-        urlObj.searchParams.get('lastSeq')
+        querySince
       );
     }
 
@@ -318,7 +324,8 @@ function attachLiveWebSocketServer(httpServer) {
       }
 
       if (msg && msg.type === 'subscribe') {
-        await subscribeClient(client, msg.matchId, msg.innings, msg.lastSeq);
+        const msgSince = msg.since !== undefined ? msg.since : msg.lastSeq;
+        await subscribeClient(client, msg.matchId, msg.innings, msgSince);
       } else {
         safeSend(client, {
           type: 'error',

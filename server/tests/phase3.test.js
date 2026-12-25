@@ -331,7 +331,7 @@ describe('Phase 3 — Live Match Engine & Realtime WebSocket System', () => {
 
     await Promise.all(
       clients.map(({ messages }) =>
-        waitFor(() => messages.some((m) => m.type === 'ball_live' && m.sequenceNumber === 15))
+        waitFor(() => messages.some((m) => m.type === 'ball' && m.seq === 15))
       )
     );
     const elapsedMs = Date.now() - startTime;
@@ -363,15 +363,13 @@ describe('Phase 3 — Live Match Engine & Realtime WebSocket System', () => {
 
     await waitFor(() => messages.some((m) => m.sequenceNumber === 17));
 
-    const ballEvents = messages.filter(
-      (m) => m.type === 'ball_replay' || m.type === 'ball_live'
-    );
-    const receivedSeqs = ballEvents.map((m) => m.sequenceNumber);
+    const ballEvents = messages.filter((m) => m.type === 'ball');
+    const receivedSeqs = ballEvents.map((m) => m.seq);
 
     // Must be strictly [11, 12, 13, 14, 15, 16, 17] — no gaps, no duplicates, replay before live
     assert.deepEqual(receivedSeqs, [11, 12, 13, 14, 15, 16, 17]);
 
-    const firstLiveIdx = messages.findIndex((m) => m.type === 'ball_live');
+    const firstLiveIdx = messages.findIndex((m) => m.type === 'ball' && m.replayed === false);
     const replayCompleteIdx = messages.findIndex((m) => m.type === 'replay_complete');
     assert.ok(replayCompleteIdx !== -1 && replayCompleteIdx < firstLiveIdx);
 

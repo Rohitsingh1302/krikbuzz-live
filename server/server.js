@@ -21,6 +21,7 @@ require('./models/ChatMessage');
 const authRoutes = require('./routes/authRoutes');
 const matchRoutes = require('./routes/matchRoutes');
 const { attachLiveWebSocketServer } = require('./ws/liveSocket');
+const { startDemoSimulator, stopAllSimulators } = require('./engine/simulator');
 
 // Create the Express application
 const app = express();
@@ -97,19 +98,42 @@ async function ensureDemoMatch() {
 }
 
 // Validate config, connect to MongoDB, ensure demo match exists, then start listening
-async function startServer() {
+async function startServer({ enableDemoSimulator = true, demoIntervalMs } = {}) {
   try {
     getJwtConfig();
     await connectDB();
     await ensureDemoMatch();
 
     const httpServer = http.createServer(app);
-    attachLiveWebSocketServer(httpServer);
+    const wss = attachLiveWebSocketServer(httpServer);
 
-    return httpServer.listen(PORT, () => {
-      console.log(`Krikbuzz Live backend server is listening on http://localhost:${PORT}`);
+    httpServer.on('close', () => {
+      stopAllSimulators();
+    });
+
+    if (enableDemoSimulator) {
+      await startDemoSimulator(demoIntervalMs);
+    }
+
+    const shutdown = async () => {
+      await stopAllSimulators();
+      wss.close();
+      httpServer.close(() => {
+        process.exit(0);
+      });
+    };
+
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+
+    return await new Promise((resolve) => {
+      httpServer.listen(PORT, () => {
+        console.log(`Krikbuzz Live backend server is listening on http://localhost:${PORT}`);
+        resolve(httpServer);
+      });
     });
   } catch (err) {
+    stopAllSimulators();
     console.error('Server failed to start:', err.message);
     process.exit(1);
   }

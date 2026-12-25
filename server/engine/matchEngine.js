@@ -17,12 +17,13 @@ function withMatchLock(matchId, task) {
   const prev = matchQueues.get(matchId) || Promise.resolve();
   const next = prev.then(task, task);
 
-  // Clean up reference once settled if no newer task replaced it
-  const cleanup = next.finally(() => {
+  // Clean up reference once settled without creating an unhandled rejection
+  const onSettled = () => {
     if (matchQueues.get(matchId) === cleanup) {
       matchQueues.delete(matchId);
     }
-  });
+  };
+  const cleanup = next.then(onSettled, onSettled);
 
   matchQueues.set(matchId, cleanup);
   return next;
@@ -164,6 +165,7 @@ async function recordDelivery(matchId, rawInput) {
             {
               matchId,
               innings: match.currentInnings,
+              cycle: match.cycle || 1,
               sequenceNumber: nextSeq,
               overNumber,
               ballNumber,
@@ -226,16 +228,23 @@ async function recordDelivery(matchId, rawInput) {
 
   // Broadcast ONLY after MongoDB transaction has committed successfully
   const event = {
-    type: 'ball_live',
+    type: 'ball',
+    seq: result.ball.sequenceNumber,
     matchId: result.ball.matchId,
     innings: result.ball.innings,
     sequenceNumber: result.ball.sequenceNumber,
+    replayed: false,
     ball: result.ball,
     scoreboard: result.scoreboard,
   };
   emitDelivery(event);
 
   return result;
+}
+
+async function listMatches() {
+  const matches = await Match.find({}).sort({ createdAt: 1 }).lean();
+  return matches.map((m) => buildScoreboard(m));
 }
 
 async function getMatchScoreboard(matchId) {
@@ -252,11 +261,15 @@ async function getDeliveriesSince(matchId, innings, lastSeq = 0) {
     throw new MatchEngineError(`Match "${matchId}" not found.`, 404);
   }
 
-  const balls = await Ball.find({
+  const query = {
     matchId,
-    innings,
     sequenceNumber: { $gt: lastSeq },
-  })
+  };
+  if (innings !== null && innings !== undefined) {
+    query.innings = innings;
+  }
+
+  const balls = await Ball.find(query)
     .sort({ sequenceNumber: 1 })
     .lean();
 
@@ -266,11 +279,40 @@ async function getDeliveriesSince(matchId, innings, lastSeq = 0) {
   };
 }
 
+/**
+ * Transitions a completed innings or match cycle into the next innings or a fresh cycle
+ * without deleting historical Ball records or resetting monotonic sequence numbers.
+ */
+async function advanceDemoCycle(matchId = 'demo') {
+  return withMatchLock(matchId, async () => {
+    const match = await Match.findById(matchId);
+    if (!match) {
+      throw new MatchEngineError(`Match "${matchId}" not found.`, 404);
+    }
+
+    const nextInnings = match.currentInnings === 1 ? 2 : 1;
+    const nextCycle = match.currentInnings === 1 ? match.cycle || 1 : (match.cycle || 1) + 1;
+
+    match.currentInnings = nextInnings;
+    match.cycle = nextCycle;
+    match.currentOver = 0;
+    match.currentScore = 0;
+    match.wickets = 0;
+    match.totalLegalBalls = 0;
+    match.status = 'live';
+
+    await match.save();
+    return buildScoreboard(match);
+  });
+}
+
 module.exports = {
   MatchEngineError,
   startMatch,
   pauseMatch,
   recordDelivery,
+  advanceDemoCycle,
+  listMatches,
   getMatchScoreboard,
   getDeliveriesSince,
   onDelivery,

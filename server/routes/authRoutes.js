@@ -68,9 +68,12 @@ router.post('/signup', async (req, res) => {
       role: 'fan',
     });
 
+    const token = signAuthToken(user);
+
     return res.status(201).json({
       success: true,
       message: 'Signup successful',
+      token,
       user: formatSafeUser(user),
     });
   } catch (err) {

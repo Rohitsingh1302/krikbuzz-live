@@ -5,6 +5,7 @@ const {
   startMatch,
   pauseMatch,
   recordDelivery,
+  listMatches,
   getMatchScoreboard,
   getDeliveriesSince,
 } = require('../engine/matchEngine');
@@ -31,6 +32,19 @@ function handleMatchError(res, err) {
   });
 }
 
+// GET /api/matches — List all available matches (including "demo")
+router.get('/', async (req, res) => {
+  try {
+    const matches = await listMatches();
+    return res.status(200).json({
+      success: true,
+      matches,
+    });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
+
 // GET /api/matches/:matchId — Inspect current scoreboard
 router.get('/:matchId', async (req, res) => {
   try {
@@ -51,7 +65,9 @@ router.get('/:matchId/balls', async (req, res) => {
     const scoreboard = await getMatchScoreboard(req.params.matchId);
     const innings =
       req.query.innings !== undefined ? Number(req.query.innings) : scoreboard.currentInnings;
-    const sinceSeq = req.query.sinceSeq !== undefined ? Number(req.query.sinceSeq) : 0;
+    const rawSince =
+      req.query.since !== undefined ? req.query.since : req.query.sinceSeq;
+    const sinceSeq = rawSince !== undefined ? Number(rawSince) : 0;
 
     if (!Number.isInteger(innings) || (innings !== 1 && innings !== 2)) {
       return res.status(400).json({
@@ -62,7 +78,7 @@ router.get('/:matchId/balls', async (req, res) => {
     if (!Number.isInteger(sinceSeq) || sinceSeq < 0) {
       return res.status(400).json({
         success: false,
-        message: 'sinceSeq must be a non-negative integer.',
+        message: 'since must be a non-negative integer.',
       });
     }
 
@@ -147,8 +163,8 @@ router.post('/:matchId/deliveries', requireAuth, requireRole('admin'), async (re
   }
 });
 
-// POST /api/matches/:matchId/simulate-ball — Admin only: generate one server-side delivery
-router.post('/:matchId/simulate-ball', requireAuth, requireRole('admin'), async (req, res) => {
+// POST /api/matches/:matchId/simulate — Admin only: generate one server-side delivery
+async function handleSimulateBall(req, res) {
   try {
     const result = await simulateSingleDelivery(req.params.matchId);
     return res.status(201).json({
@@ -159,6 +175,9 @@ router.post('/:matchId/simulate-ball', requireAuth, requireRole('admin'), async 
   } catch (err) {
     return handleMatchError(res, err);
   }
-});
+}
+
+router.post('/:matchId/simulate', requireAuth, requireRole('admin'), handleSimulateBall);
+router.post('/:matchId/simulate-ball', requireAuth, requireRole('admin'), handleSimulateBall);
 
 module.exports = router;

@@ -1,4 +1,11 @@
-const { recordDelivery, getMatchScoreboard } = require('./matchEngine');
+const {
+  startMatch,
+  recordDelivery,
+  advanceDemoCycle,
+  getMatchScoreboard,
+} = require('./matchEngine');
+
+const DEFAULT_SIMULATOR_INTERVAL_MS = 2500;
 
 const BATTERS = ['R. Sharma', 'V. Kohli', 'S. Gill', 'S. Yadav', 'H. Pandya'];
 const BOWLERS = ['J. Bumrah', 'M. Siraj', 'R. Jadeja', 'K. Yadav', 'A. Singh'];
@@ -40,31 +47,61 @@ async function simulateSingleDelivery(matchId) {
   return recordDelivery(matchId, input);
 }
 
-function startSimulator(matchId, intervalMs = 1500) {
+function startSimulator(matchId, intervalMs = 1500, { autoAdvanceOnComplete = false } = {}) {
   if (activeSimulators.has(matchId)) {
     return false;
   }
 
-  let runningTick = false;
-  const timer = setInterval(async () => {
-    if (runningTick) return;
-    runningTick = true;
+  const entry = {
+    timer: null,
+    stopped: false,
+    inFlight: null,
+  };
+
+  const runTick = async () => {
+    if (entry.stopped) return;
     try {
-      const scoreboard = await getMatchScoreboard(matchId);
-      if (scoreboard.status !== 'live') {
-        stopSimulator(matchId);
+      let scoreboard = await getMatchScoreboard(matchId);
+      if (entry.stopped) return;
+
+      const isInningsDone =
+        scoreboard.status === 'completed' ||
+        scoreboard.wickets >= 10 ||
+        scoreboard.totalLegalBalls >= 120;
+
+      if (isInningsDone) {
+        if (autoAdvanceOnComplete) {
+          scoreboard = await advanceDemoCycle(matchId);
+        } else {
+          stopSimulator(matchId);
+          return;
+        }
+      }
+
+      if (entry.stopped || scoreboard.status !== 'live') {
+        if (scoreboard.status !== 'live') {
+          stopSimulator(matchId);
+        }
         return;
       }
+
       const result = await simulateSingleDelivery(matchId);
-      if (result.scoreboard.status === 'completed') {
+      if (result.scoreboard.status === 'completed' && !autoAdvanceOnComplete) {
         stopSimulator(matchId);
       }
     } catch (err) {
-      console.error(`Simulator error for match "${matchId}":`, err.message);
+      if (!entry.stopped) {
+        console.error(`Simulator error for match "${matchId}":`, err.message);
+      }
       stopSimulator(matchId);
-    } finally {
-      runningTick = false;
     }
+  };
+
+  const timer = setInterval(() => {
+    if (entry.stopped || entry.inFlight) return;
+    entry.inFlight = runTick().finally(() => {
+      entry.inFlight = null;
+    });
   }, intervalMs);
 
   // Do not keep Node process alive solely for simulator interval
@@ -72,28 +109,70 @@ function startSimulator(matchId, intervalMs = 1500) {
     timer.unref();
   }
 
-  activeSimulators.set(matchId, timer);
+  entry.timer = timer;
+  activeSimulators.set(matchId, entry);
   return true;
 }
 
 function stopSimulator(matchId) {
-  const timer = activeSimulators.get(matchId);
-  if (!timer) {
+  const entry = activeSimulators.get(matchId);
+  if (!entry) {
     return false;
   }
-  clearInterval(timer);
+  entry.stopped = true;
+  clearInterval(entry.timer);
   activeSimulators.delete(matchId);
   return true;
+}
+
+function stopAllSimulators() {
+  const pending = [];
+  for (const [matchId, entry] of activeSimulators.entries()) {
+    entry.stopped = true;
+    clearInterval(entry.timer);
+    if (entry.inFlight) {
+      pending.push(entry.inFlight);
+    }
+    activeSimulators.delete(matchId);
+  }
+  return Promise.allSettled(pending);
 }
 
 function isSimulatorRunning(matchId) {
   return activeSimulators.has(matchId);
 }
 
+/**
+ * Starts the always-live simulator for the "demo" match after DB startup.
+ * Preserves existing balls and sequence numbers across restarts, avoids duplicate loops,
+ * and never generates balls if the match is already completed.
+ */
+async function startDemoSimulator(intervalMs = DEFAULT_SIMULATOR_INTERVAL_MS) {
+  if (activeSimulators.has('demo')) {
+    return false;
+  }
+
+  const scoreboard = await getMatchScoreboard('demo');
+  if (scoreboard.status === 'completed') {
+    await advanceDemoCycle('demo');
+  } else if (scoreboard.status === 'upcoming') {
+    await startMatch('demo');
+  }
+
+  const started = startSimulator('demo', intervalMs, { autoAdvanceOnComplete: true });
+  if (started) {
+    console.log(`Demo match simulator started (interval: ${intervalMs}ms).`);
+  }
+  return started;
+}
+
 module.exports = {
+  DEFAULT_SIMULATOR_INTERVAL_MS,
   buildRandomDeliveryInput,
   simulateSingleDelivery,
   startSimulator,
   stopSimulator,
+  stopAllSimulators,
   isSimulatorRunning,
+  startDemoSimulator,
 };

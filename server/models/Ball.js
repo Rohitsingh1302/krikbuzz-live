@@ -14,6 +14,11 @@ const ballSchema = new mongoose.Schema(
       min: 1,
       max: 2,
     },
+    cycle: {
+      type: Number,
+      min: 1,
+      default: 1,
+    },
     sequenceNumber: {
       type: Number,
       required: [true, 'sequenceNumber is required'],
