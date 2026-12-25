@@ -1,0 +1,352 @@
+const { WebSocketServer, WebSocket } = require('ws');
+const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
+const User = require('../models/User');
+const { getJwtConfig } = require('../config/jwt');
+const { formatSafeUser } = require('../utils/auth');
+const { getDeliveriesSince, onDelivery } = require('../engine/matchEngine');
+
+const MAX_BUFFERED_BYTES = 1024 * 1024; // 1 MB backpressure guard for slow clients
+const HEARTBEAT_INTERVAL_MS = 30000;
+
+function safeSend(client, payloadOrObj) {
+  const { ws } = client;
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    return false;
+  }
+  if (ws.bufferedAmount > MAX_BUFFERED_BYTES) {
+    return false;
+  }
+
+  try {
+    const payload =
+      typeof payloadOrObj === 'string' ? payloadOrObj : JSON.stringify(payloadOrObj);
+    ws.send(payload);
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+function extractToken(req, urlObj) {
+  const queryToken = urlObj.searchParams.get('token');
+  if (queryToken && queryToken.trim()) {
+    return queryToken.trim();
+  }
+
+  const authHeader = req.headers.authorization;
+  if (authHeader && typeof authHeader === 'string') {
+    const parts = authHeader.split(' ');
+    if (parts.length === 2 && parts[0] === 'Bearer' && parts[1].trim()) {
+      return parts[1].trim();
+    }
+  }
+
+  return null;
+}
+
+async function authenticateSocket(req, urlObj) {
+  const token = extractToken(req, urlObj);
+  if (!token) {
+    throw new Error('Authentication required. Missing JWT token.');
+  }
+
+  const { secret, algorithm } = getJwtConfig();
+  let decoded;
+  try {
+    decoded = jwt.verify(token, secret, { algorithms: [algorithm] });
+  } catch (err) {
+    if (err.name === 'TokenExpiredError') {
+      throw new Error('Token has expired.');
+    }
+    throw new Error('Invalid authentication token.');
+  }
+
+  const userId = decoded && decoded.sub;
+  if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+    throw new Error('Invalid authentication token.');
+  }
+
+  const user = await User.findById(userId).select('-passwordHash');
+  if (!user) {
+    throw new Error('User account no longer exists.');
+  }
+
+  return formatSafeUser(user);
+}
+
+function parseSubscriptionParams(rawMatchId, rawInnings, rawLastSeq) {
+  const matchId = typeof rawMatchId === 'string' ? rawMatchId.trim() : '';
+  if (!matchId) {
+    throw new Error('matchId is required.');
+  }
+
+  let innings = 1;
+  if (rawInnings !== undefined && rawInnings !== null && rawInnings !== '') {
+    const parsedInnings = Number(rawInnings);
+    if (!Number.isInteger(parsedInnings) || (parsedInnings !== 1 && parsedInnings !== 2)) {
+      throw new Error('innings must be 1 or 2.');
+    }
+    innings = parsedInnings;
+  }
+
+  let lastSeq = 0;
+  if (rawLastSeq !== undefined && rawLastSeq !== null && rawLastSeq !== '') {
+    const parsedSeq = Number(rawLastSeq);
+    if (!Number.isInteger(parsedSeq) || parsedSeq < 0) {
+      throw new Error('lastSeq must be a non-negative integer.');
+    }
+    lastSeq = parsedSeq;
+  }
+
+  return { matchId, innings, lastSeq };
+}
+
+/**
+ * Attaches the live match WebSocket server to an existing HTTP server at /ws.
+ */
+function attachLiveWebSocketServer(httpServer) {
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+  const matchRooms = new Map(); // matchId -> Set<clientContext>
+
+  function removeClientFromRoom(client) {
+    if (!client.matchId) return;
+    const room = matchRooms.get(client.matchId);
+    if (!room) return;
+    room.delete(client);
+    if (room.size === 0) {
+      matchRooms.delete(client.matchId);
+    }
+    client.matchId = null;
+  }
+
+  async function subscribeClient(client, rawMatchId, rawInnings, rawLastSeq) {
+    let params;
+    try {
+      params = parseSubscriptionParams(rawMatchId, rawInnings, rawLastSeq);
+    } catch (err) {
+      safeSend(client, { type: 'error', message: err.message });
+      return;
+    }
+
+    const { matchId, innings, lastSeq } = params;
+
+    // Detach from any previous match room
+    removeClientFromRoom(client);
+
+    // Join room and enable buffering BEFORE querying MongoDB so no live event
+    // committed during the replay query can be lost.
+    client.matchId = matchId;
+    client.innings = innings;
+    client.replaying = true;
+    client.buffer = [];
+    client.lastSentSeq = lastSeq;
+
+    let room = matchRooms.get(matchId);
+    if (!room) {
+      room = new Set();
+      matchRooms.set(matchId, room);
+    }
+    room.add(client);
+
+    try {
+      const { balls, scoreboard } = await getDeliveriesSince(matchId, innings, lastSeq);
+
+      // Abort if client disconnected while replay query was in flight
+      if (client.ws.readyState !== WebSocket.OPEN) {
+        removeClientFromRoom(client);
+        return;
+      }
+
+      // 1. Send all missed balls in strict ascending sequence order
+      for (const ball of balls) {
+        if (ball.sequenceNumber > client.lastSentSeq) {
+          const ok = safeSend(client, {
+            type: 'ball_replay',
+            matchId,
+            innings,
+            sequenceNumber: ball.sequenceNumber,
+            ball,
+            scoreboard,
+          });
+          if (!ok) {
+            removeClientFromRoom(client);
+            client.ws.terminate();
+            return;
+          }
+          client.lastSentSeq = ball.sequenceNumber;
+        }
+      }
+
+      // 2. Notify client that historical replay is finished
+      safeSend(client, {
+        type: 'replay_complete',
+        matchId,
+        innings,
+        lastSeq: client.lastSentSeq,
+        scoreboard,
+      });
+
+      // 3. Drain any live events that arrived while replay was running, deduplicating by sequenceNumber
+      client.buffer.sort((a, b) => a.sequenceNumber - b.sequenceNumber);
+      for (const liveEvent of client.buffer) {
+        if (
+          liveEvent.innings === client.innings &&
+          liveEvent.sequenceNumber > client.lastSentSeq
+        ) {
+          const ok = safeSend(client, liveEvent);
+          if (!ok) {
+            removeClientFromRoom(client);
+            client.ws.terminate();
+            return;
+          }
+          client.lastSentSeq = liveEvent.sequenceNumber;
+        }
+      }
+
+      client.buffer = [];
+      client.replaying = false;
+    } catch (err) {
+      removeClientFromRoom(client);
+      client.replaying = false;
+      client.buffer = [];
+      safeSend(client, {
+        type: 'error',
+        message: err.message || 'Failed to subscribe to match.',
+      });
+    }
+  }
+
+  // Subscribe to matchEngine committed deliveries and fan out to connected clients
+  const unsubscribeEngine = onDelivery((event) => {
+    const room = matchRooms.get(event.matchId);
+    if (!room || room.size === 0) return;
+
+    // Pre-serialize once for all non-replaying clients (scales efficiently to 50+ clients)
+    const serialized = JSON.stringify(event);
+
+    for (const client of Array.from(room)) {
+      if (client.ws.readyState !== WebSocket.OPEN) {
+        removeClientFromRoom(client);
+        continue;
+      }
+
+      if (client.innings !== event.innings) {
+        continue;
+      }
+
+      if (client.replaying) {
+        client.buffer.push(event);
+        continue;
+      }
+
+      if (event.sequenceNumber <= client.lastSentSeq) {
+        continue;
+      }
+
+      const ok = safeSend(client, serialized);
+      if (ok) {
+        client.lastSentSeq = event.sequenceNumber;
+      } else {
+        removeClientFromRoom(client);
+        try {
+          client.ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  wss.on('connection', async (ws, req) => {
+    const client = {
+      ws,
+      user: null,
+      matchId: null,
+      innings: 1,
+      replaying: false,
+      buffer: [],
+      lastSentSeq: 0,
+      isAlive: true,
+    };
+
+    ws.on('pong', () => {
+      client.isAlive = true;
+    });
+
+    ws.on('close', () => {
+      removeClientFromRoom(client);
+    });
+
+    ws.on('error', () => {
+      removeClientFromRoom(client);
+    });
+
+    let urlObj;
+    try {
+      urlObj = new URL(req.url, 'http://localhost');
+      client.user = await authenticateSocket(req, urlObj);
+    } catch (err) {
+      safeSend(client, { type: 'error', message: err.message });
+      ws.close(4001, err.message);
+      return;
+    }
+
+    safeSend(client, {
+      type: 'connected',
+      user: client.user,
+    });
+
+    // Support immediate subscription via URL query params (?matchId=demo&innings=1&lastSeq=0)
+    const queryMatchId = urlObj.searchParams.get('matchId');
+    if (queryMatchId !== null) {
+      await subscribeClient(
+        client,
+        queryMatchId,
+        urlObj.searchParams.get('innings'),
+        urlObj.searchParams.get('lastSeq')
+      );
+    }
+
+    ws.on('message', async (rawData) => {
+      let msg;
+      try {
+        msg = JSON.parse(rawData.toString());
+      } catch {
+        safeSend(client, { type: 'error', message: 'Invalid JSON message.' });
+        return;
+      }
+
+      if (msg && msg.type === 'subscribe') {
+        await subscribeClient(client, msg.matchId, msg.innings, msg.lastSeq);
+      } else {
+        safeSend(client, {
+          type: 'error',
+          message: 'Unsupported message type. Expected "subscribe".',
+        });
+      }
+    });
+  });
+
+  // Periodic heartbeat to detect and clean up stale/broken connections
+  const heartbeatTimer = setInterval(() => {
+    for (const ws of wss.clients) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      ws.ping();
+    }
+  }, HEARTBEAT_INTERVAL_MS);
+
+  if (typeof heartbeatTimer.unref === 'function') {
+    heartbeatTimer.unref();
+  }
+
+  wss.on('close', () => {
+    clearInterval(heartbeatTimer);
+    unsubscribeEngine();
+    matchRooms.clear();
+  });
+
+  return wss;
+}
+
+module.exports = { attachLiveWebSocketServer };

@@ -52,12 +52,28 @@ const ballSchema = new mongoose.Schema(
       min: 0,
       default: 0,
     },
+    extraType: {
+      type: String,
+      enum: ['none', 'wide', 'noball', 'bye', 'legbye'],
+      default: 'none',
+    },
+    bowlerRuns: {
+      type: Number,
+      required: true,
+      min: 0,
+      default: 0,
+    },
     wickets: {
       type: Number,
       required: true,
       min: 0,
       max: 1,
       default: 0,
+    },
+    wicketType: {
+      type: String,
+      enum: ['none', 'bowled', 'caught', 'lbw', 'run_out', 'stumped', 'hit_wicket'],
+      default: 'none',
     },
     isLegalDelivery: {
       type: Boolean,

@@ -1,0 +1,164 @@
+const express = require('express');
+const { requireAuth, requireRole } = require('../middleware/auth');
+const {
+  MatchEngineError,
+  startMatch,
+  pauseMatch,
+  recordDelivery,
+  getMatchScoreboard,
+  getDeliveriesSince,
+} = require('../engine/matchEngine');
+const {
+  simulateSingleDelivery,
+  startSimulator,
+  stopSimulator,
+  isSimulatorRunning,
+} = require('../engine/simulator');
+
+const router = express.Router();
+
+function handleMatchError(res, err) {
+  if (err instanceof MatchEngineError) {
+    return res.status(err.statusCode).json({
+      success: false,
+      message: err.message,
+    });
+  }
+  console.error('Match route error:', err.message);
+  return res.status(500).json({
+    success: false,
+    message: 'Match engine error.',
+  });
+}
+
+// GET /api/matches/:matchId — Inspect current scoreboard
+router.get('/:matchId', async (req, res) => {
+  try {
+    const scoreboard = await getMatchScoreboard(req.params.matchId);
+    return res.status(200).json({
+      success: true,
+      scoreboard,
+      simulatorRunning: isSimulatorRunning(req.params.matchId),
+    });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
+
+// GET /api/matches/:matchId/balls — Inspect persisted deliveries (optionally since a sequence number)
+router.get('/:matchId/balls', async (req, res) => {
+  try {
+    const scoreboard = await getMatchScoreboard(req.params.matchId);
+    const innings =
+      req.query.innings !== undefined ? Number(req.query.innings) : scoreboard.currentInnings;
+    const sinceSeq = req.query.sinceSeq !== undefined ? Number(req.query.sinceSeq) : 0;
+
+    if (!Number.isInteger(innings) || (innings !== 1 && innings !== 2)) {
+      return res.status(400).json({
+        success: false,
+        message: 'innings must be 1 or 2.',
+      });
+    }
+    if (!Number.isInteger(sinceSeq) || sinceSeq < 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'sinceSeq must be a non-negative integer.',
+      });
+    }
+
+    const { balls } = await getDeliveriesSince(req.params.matchId, innings, sinceSeq);
+    return res.status(200).json({
+      success: true,
+      scoreboard,
+      balls,
+    });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
+
+// POST /api/matches/:matchId/start — Admin only: start match (and optionally simulator)
+router.post('/:matchId/start', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const scoreboard = await startMatch(req.params.matchId);
+    const { startSimulator: shouldSimulate = false, intervalMs = 1500 } = req.body || {};
+
+    let simulatorStarted = false;
+    if (shouldSimulate) {
+      const parsedInterval = Number(intervalMs);
+      if (!Number.isInteger(parsedInterval) || parsedInterval < 100) {
+        return res.status(400).json({
+          success: false,
+          message: 'intervalMs must be an integer >= 100.',
+        });
+      }
+      simulatorStarted = startSimulator(req.params.matchId, parsedInterval);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Match is now live.',
+      scoreboard,
+      simulatorRunning: isSimulatorRunning(req.params.matchId) || simulatorStarted,
+    });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
+
+// POST /api/matches/:matchId/pause — Admin only: pause match and stop simulator
+router.post('/:matchId/pause', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    stopSimulator(req.params.matchId);
+    const scoreboard = await pauseMatch(req.params.matchId);
+    return res.status(200).json({
+      success: true,
+      message: 'Match paused.',
+      scoreboard,
+      simulatorRunning: false,
+    });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
+
+// POST /api/matches/:matchId/deliveries — Admin only: record an official ball delivery
+router.post('/:matchId/deliveries', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    // Whitelist only delivery fields; never trust client-supplied score or sequenceNumber
+    const { batter, bowler, runs, extras, extraType, wickets, wicketType } = req.body || {};
+    const result = await recordDelivery(req.params.matchId, {
+      batter,
+      bowler,
+      runs,
+      extras,
+      extraType,
+      wickets,
+      wicketType,
+    });
+
+    return res.status(201).json({
+      success: true,
+      ball: result.ball,
+      scoreboard: result.scoreboard,
+    });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
+
+// POST /api/matches/:matchId/simulate-ball — Admin only: generate one server-side delivery
+router.post('/:matchId/simulate-ball', requireAuth, requireRole('admin'), async (req, res) => {
+  try {
+    const result = await simulateSingleDelivery(req.params.matchId);
+    return res.status(201).json({
+      success: true,
+      ball: result.ball,
+      scoreboard: result.scoreboard,
+    });
+  } catch (err) {
+    return handleMatchError(res, err);
+  }
+});
+
+module.exports = router;

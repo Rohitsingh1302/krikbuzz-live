@@ -1,4 +1,5 @@
 const path = require('path');
+const http = require('http');
 const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
@@ -18,6 +19,8 @@ require('./models/Prediction');
 require('./models/ChatMessage');
 
 const authRoutes = require('./routes/authRoutes');
+const matchRoutes = require('./routes/matchRoutes');
+const { attachLiveWebSocketServer } = require('./ws/liveSocket');
 
 // Create the Express application
 const app = express();
@@ -38,6 +41,9 @@ app.get('/api/health', (req, res) => {
 
 // Phase 2 authentication routes
 app.use('/api/auth', authRoutes);
+
+// Phase 3 live match routes
+app.use('/api/matches', matchRoutes);
 
 // Handle malformed JSON request bodies without leaking stack traces
 app.use((err, req, res, next) => {
@@ -97,7 +103,10 @@ async function startServer() {
     await connectDB();
     await ensureDemoMatch();
 
-    return app.listen(PORT, () => {
+    const httpServer = http.createServer(app);
+    attachLiveWebSocketServer(httpServer);
+
+    return httpServer.listen(PORT, () => {
       console.log(`Krikbuzz Live backend server is listening on http://localhost:${PORT}`);
     });
   } catch (err) {
