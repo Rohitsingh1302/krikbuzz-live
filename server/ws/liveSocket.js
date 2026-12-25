@@ -235,7 +235,7 @@ function attachLiveWebSocketServer(httpServer) {
       if (closed) return;
       generateBallCommentary(event.ball)
         .then((text) => {
-        lastCommentaryError = null;
+          lastCommentaryError = null;
           emitCommentary({
             type: 'commentary',
             matchId: event.matchId,
@@ -249,6 +249,13 @@ function attachLiveWebSocketServer(httpServer) {
             console.error('Ball commentary generation failed:', err.message);
             lastCommentaryError = err.message;
           }
+          emitCommentary({
+            type: 'commentary_unavailable',
+            matchId: event.matchId,
+            innings: event.innings,
+            sequenceNumber: event.sequenceNumber,
+            reason: 'Commentary is temporarily unavailable.',
+          });
         });
     });
 

@@ -85,7 +85,18 @@ Vite will print the local URL (typically `http://localhost:5173`) where you can 
 Configure `GEMINI_API_KEY` in the project-root `.env` file to enable AI chat moderation
 and asynchronous ball commentary. Do not commit the key. If it is missing, chat returns
 HTTP 503 rather than accepting an unmoderated message; commentary failures are logged
-without interrupting ball persistence or live delivery.
+and reported per ball without interrupting ball persistence or live delivery. Gemini
+requests are concurrency-limited and transient provider/network failures receive at
+most two short retries.
+
+To opt in to live Gemini checks from the `server/` directory, run:
+
+```powershell
+$env:RUN_GEMINI_INTEGRATION = '1'
+node --test tests/gemini.integration.test.js
+```
+
+These tests use the key from the root `.env` and consume Gemini API quota.
 
 - `POST /api/matches/:id/chat` — authenticated fans submit `{ "text": "..." }`.
   Accepted messages are stored and broadcast as WebSocket `chat_message` events.
@@ -94,4 +105,5 @@ without interrupting ball persistence or live delivery.
   as unavailable rather than guessed.
 - WebSocket `commentary` events contain the match, innings, sequence number, and
   generated line for a persisted ball. Existing `ball` and `leaderboard_update`
-  events are unchanged.
+  events are unchanged. A `commentary_unavailable` event identifies a ball whose
+  commentary could not be generated.

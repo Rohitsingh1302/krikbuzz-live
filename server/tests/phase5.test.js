@@ -15,6 +15,7 @@ const ChatMessage = require('../models/ChatMessage');
 
 const RUN_ID = Date.now();
 const MATCH_ID = `phase5-match-${RUN_ID}`;
+const EMPTY_MATCH_ID = `phase5-empty-match-${RUN_ID}`;
 const FAN_EMAIL = `p5-fan-${RUN_ID}@test.krikbuzz.local`;
 const MODERATION_FAN_EMAIL = `p5-mod-fan-${RUN_ID}@test.krikbuzz.local`;
 const RATE_FAN_EMAIL = `p5-rate-fan-${RUN_ID}@test.krikbuzz.local`;
@@ -33,6 +34,7 @@ let originalFetch;
 let originalGeminiApiKey;
 let geminiResponder;
 let geminiRequests;
+let geminiHttpResponder;
 
 async function apiRequest(method, routePath, { body, token } = {}) {
   const response = await fetch(`${baseUrl}${routePath}`, {
@@ -78,6 +80,7 @@ describe('Phase 5 — Fan Chat and AI', () => {
     originalGeminiApiKey = process.env.GEMINI_API_KEY;
     process.env.GEMINI_API_KEY = 'unit-test-key';
     geminiRequests = [];
+    geminiHttpResponder = null;
     geminiResponder = async (prompt, systemInstruction) => {
       if (systemInstruction.includes('Moderate a fan message')) {
         return JSON.stringify({ allowed: !prompt.toLowerCase().includes('abusive') });
@@ -90,6 +93,9 @@ describe('Phase 5 — Fan Chat and AI', () => {
         const prompt = requestBody.contents[0].parts[0].text;
         const systemInstruction = requestBody.systemInstruction.parts[0].text;
         geminiRequests.push({ url: String(url), systemInstruction });
+        if (geminiHttpResponder) {
+          return geminiHttpResponder({ url, options, requestBody });
+        }
         const text = await geminiResponder(prompt, systemInstruction);
         return {
           ok: true,
@@ -141,6 +147,12 @@ describe('Phase 5 — Fan Chat and AI', () => {
       teams: { teamA: 'Falcons', teamB: 'Tigers' },
       status: 'live',
     });
+    await Match.create({
+      _id: EMPTY_MATCH_ID,
+      name: 'Empty Phase 5 Test Match',
+      teams: { teamA: 'Falcons', teamB: 'Tigers' },
+      status: 'upcoming',
+    });
 
     httpServer = http.createServer(app);
     wss = attachLiveWebSocketServer(httpServer);
@@ -161,6 +173,7 @@ describe('Phase 5 — Fan Chat and AI', () => {
     await ChatMessage.deleteMany({ matchId: MATCH_ID });
     await Ball.deleteMany({ matchId: MATCH_ID });
     await Match.deleteOne({ _id: MATCH_ID });
+    await Match.deleteOne({ _id: EMPTY_MATCH_ID });
     await User.deleteMany({
       email: {
         $in: [FAN_EMAIL, MODERATION_FAN_EMAIL, RATE_FAN_EMAIL, ADMIN_EMAIL],
@@ -330,6 +343,29 @@ describe('Phase 5 — Fan Chat and AI', () => {
     });
   });
 
+  it('handles empty match data without inventing statistics', async () => {
+    const topScorer = await apiRequest('POST', `/api/matches/${EMPTY_MATCH_ID}/ask`, {
+      body: { question: 'Who is the top scorer?' },
+    });
+    assert.deepEqual(topScorer.json, {
+      answer: 'That information is not available from the stored match data.',
+    });
+
+    const totalRuns = await apiRequest('POST', `/api/matches/${EMPTY_MATCH_ID}/ask`, {
+      body: { question: 'What are the total runs?' },
+    });
+    assert.deepEqual(totalRuns.json, {
+      answer: 'Total runs in this match cycle: 0.',
+    });
+
+    const currentScore = await apiRequest('POST', `/api/matches/${EMPTY_MATCH_ID}/ask`, {
+      body: { question: 'What is the current score?' },
+    });
+    assert.deepEqual(currentScore.json, {
+      answer: 'Current innings score: 0/0 in 0 overs.',
+    });
+  });
+
   it('does not wait for AI commentary before persisting or broadcasting a ball', async () => {
     let releaseCommentary;
     let commentaryStarted = false;
@@ -390,6 +426,56 @@ describe('Phase 5 — Fan Chat and AI', () => {
     assert.equal(commentaryRequest?.url, expectedEndpoint);
   });
 
+  it('retries commentary after provider failures and reports unavailable output', async () => {
+    let attempts = 0;
+    geminiHttpResponder = async () => {
+      attempts += 1;
+      return {
+        ok: false,
+        status: 503,
+        headers: { get: () => null },
+      };
+    };
+
+    const { ws, messages } = await connectWs(
+      `${wsBaseUrl}?token=${fanToken}&matchId=${MATCH_ID}&since=3`
+    );
+    try {
+      await waitFor(() => messages.some((message) => message.type === 'replay_complete'));
+      const result = await Promise.race([
+        apiRequest('POST', `/api/matches/${MATCH_ID}/deliveries`, {
+          token: adminToken,
+          body: { batter: 'D. Batter', bowler: 'E. Bowler', runs: 1 },
+        }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('Delivery waited for Gemini retry')), 1000)
+        ),
+      ]);
+
+      assert.equal(result.status, 201);
+      await waitFor(() =>
+        messages.some((message) => message.type === 'ball' && message.seq === 4)
+      );
+      await waitFor(() =>
+        messages.some(
+          (message) =>
+            message.type === 'commentary_unavailable' &&
+            message.sequenceNumber === 4
+        )
+      );
+      assert.equal(attempts, 3);
+      assert.equal(
+        messages.some(
+          (message) => message.type === 'commentary' && message.sequenceNumber === 4
+        ),
+        false
+      );
+    } finally {
+      geminiHttpResponder = null;
+      ws.close();
+    }
+  });
+
   it('fails closed when Gemini moderation cannot be configured', async () => {
     process.env.GEMINI_API_KEY = '';
     const result = await apiRequest('POST', `/api/matches/${MATCH_ID}/chat`, {
@@ -399,5 +485,49 @@ describe('Phase 5 — Fan Chat and AI', () => {
     assert.equal(result.status, 503);
     assert.match(result.json.message, /GEMINI_API_KEY/);
     process.env.GEMINI_API_KEY = 'unit-test-key';
+  });
+
+  it('fails closed on repeated moderation HTTP 429 without saving or broadcasting', async () => {
+    let attempts = 0;
+    geminiHttpResponder = async () => {
+      attempts += 1;
+      return {
+        ok: false,
+        status: 429,
+        headers: { get: () => null },
+      };
+    };
+
+    const { ws, messages } = await connectWs(
+      `${wsBaseUrl}?token=${moderationFanToken}&matchId=${MATCH_ID}&since=4`
+    );
+    try {
+      await waitFor(() => messages.some((message) => message.type === 'replay_complete'));
+      const result = await apiRequest('POST', `/api/matches/${MATCH_ID}/chat`, {
+        token: moderationFanToken,
+        body: { text: 'This must not pass without moderation' },
+      });
+
+      assert.equal(result.status, 503);
+      assert.equal(attempts, 3);
+      assert.equal(
+        await ChatMessage.countDocuments({
+          matchId: MATCH_ID,
+          text: 'This must not pass without moderation',
+        }),
+        0
+      );
+      assert.equal(
+        messages.some(
+          (message) =>
+            message.type === 'chat_message' &&
+            message.text === 'This must not pass without moderation'
+        ),
+        false
+      );
+    } finally {
+      geminiHttpResponder = null;
+      ws.close();
+    }
   });
 });
