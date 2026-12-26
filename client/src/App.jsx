@@ -1,121 +1,84 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
+import { useEffect, useState } from 'react'
+import AuthScreen from './AuthScreen.jsx'
+import MatchDashboard from './MatchDashboard.jsx'
+import { apiRequest, AUTH_STORAGE_KEY } from './api.js'
 import './App.css'
 
 function App() {
-  const [count, setCount] = useState(0)
+  const [session, setSession] = useState(null)
+  const [isRestoring, setIsRestoring] = useState(() => Boolean(localStorage.getItem(AUTH_STORAGE_KEY)))
+  const [sessionMessage, setSessionMessage] = useState('')
+
+  useEffect(() => {
+    const handleExpiredSession = (event) => {
+      localStorage.removeItem(AUTH_STORAGE_KEY)
+      setSession(null)
+      setSessionMessage(event.detail?.message || 'Your session expired. Please sign in again.')
+    }
+
+    window.addEventListener('auth:expired', handleExpiredSession)
+    return () => window.removeEventListener('auth:expired', handleExpiredSession)
+  }, [])
+
+  useEffect(() => {
+    let active = true
+    const savedToken = localStorage.getItem(AUTH_STORAGE_KEY)
+
+    if (!savedToken) return undefined
+
+    apiRequest('/api/auth/me', { token: savedToken })
+      .then(({ user }) => {
+        if (active) setSession({ token: savedToken, user })
+      })
+      .catch((error) => {
+        if (active && error.status !== 401) {
+          setSessionMessage(`Could not restore your session: ${error.message}`)
+        }
+      })
+      .finally(() => {
+        if (active) setIsRestoring(false)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [])
+
+  function handleAuthenticated(result) {
+    localStorage.setItem(AUTH_STORAGE_KEY, result.token)
+    setSession({ token: result.token, user: result.user })
+    setSessionMessage('')
+  }
+
+  function handleSignOut() {
+    localStorage.removeItem(AUTH_STORAGE_KEY)
+    setSession(null)
+    setSessionMessage('You have been signed out.')
+  }
+
+  if (isRestoring) {
+    return (
+      <main className="boot-screen" aria-live="polite">
+        <span className="brand-mark" aria-hidden="true">K</span>
+        <p>Loading Krikbuzz Live…</p>
+      </main>
+    )
+  }
+
+  if (!session) {
+    return (
+      <AuthScreen
+        onAuthenticated={handleAuthenticated}
+        notice={sessionMessage}
+      />
+    )
+  }
 
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
-
-      <div className="ticks"></div>
-
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
+    <MatchDashboard
+      session={session}
+      onSignOut={handleSignOut}
+    />
   )
 }
 
