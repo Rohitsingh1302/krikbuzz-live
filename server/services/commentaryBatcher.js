@@ -23,17 +23,20 @@ function createCommentaryBatcher({
     return error;
   }
 
-  function reportUnavailable(ball, error) {
+  function reportUnavailable(ball, error, notifyError = true) {
     try {
       onResult({
         ball,
         unavailable: true,
-        reason: 'Commentary is temporarily unavailable.',
+        reason: error?.category === 'quota_exhausted'
+          || error?.category === 'quota_circuit_open'
+          ? 'AI commentary is paused during the quota cooldown.'
+          : 'Commentary is temporarily unavailable.',
       });
     } catch (callbackError) {
       onError(callbackError, [ball]);
     }
-    if (error) onError(error, [ball]);
+    if (error && notifyError) onError(error, [ball]);
   }
 
   function flush() {
@@ -93,7 +96,7 @@ function createCommentaryBatcher({
       })
       .catch((error) => {
         onError(error, batch)
-        for (const ball of batch) reportUnavailable(ball)
+        for (const ball of batch) reportUnavailable(ball, error, false)
       })
   }
 

@@ -79,19 +79,116 @@ describe('Gemini request reliability', () => {
     }
   });
 
-  it('retries HTTP 429 and 503 responses with bounded backoff', async () => {
+  it('retries transient HTTP 502 and 503 responses with bounded backoff', async () => {
     const { service } = createFastService();
     let attempts = 0;
     globalThis.fetch = async () => {
       attempts += 1;
-      if (attempts === 1) return makeResponse(429, '', '0.01');
-      if (attempts === 2) return makeResponse(503, '');
+      if (attempts === 1) return makeResponse(503, '');
+      if (attempts === 2) return makeResponse(502, '');
       return makeResponse(200, commentaryJson(BALL.sequenceNumber));
     };
 
     const commentary = await service.generateBallCommentary(BALL);
     assert.equal(commentary, 'A batter hits a four.');
     assert.equal(attempts, 3);
+  });
+
+  it('opens the project Gemini circuit on HTTP 429 without retrying or submitting queued work', async () => {
+    const circuitEvents = [];
+    const { service, scheduler } = createFastService({
+      quotaCooldownMs: 60000,
+      onQuotaCircuitEvent: (event) => circuitEvents.push(event),
+    });
+    let attempts = 0;
+    globalThis.fetch = async () => {
+      attempts += 1;
+      return makeResponse(429, '');
+    };
+
+    await assert.rejects(
+      service.generateBallCommentary(BALL),
+      (error) => error.category === 'quota_exhausted' && error.httpStatus === 429
+    );
+    assert.equal(attempts, 1);
+    const circuitState = scheduler.getQuotaCircuitState();
+    assert.equal(circuitState.open, true);
+    assert.equal(circuitState.reason, 'provider_http_429');
+    assert.equal(circuitState.cooldownMs, 60000);
+    assert.ok(circuitState.remainingMs > 0 && circuitState.remainingMs <= 60000);
+
+    await assert.rejects(
+      service.generateBallCommentary({ ...BALL, sequenceNumber: 15 }),
+      (error) => error.category === 'quota_circuit_open'
+    );
+    let moderationRequestStarted = false;
+    await assert.rejects(
+      scheduler.schedule(() => {
+        moderationRequestStarted = true;
+      }, { priority: 'moderation' }),
+      (error) => error.category === 'quota_circuit_open'
+    );
+    assert.equal(moderationRequestStarted, false);
+    assert.equal(attempts, 1);
+    assert.equal(circuitEvents[0].reason, 'provider_http_429');
+    assert.equal(circuitEvents[0].httpStatus, 429);
+  });
+
+  it('recovers after cooldown and supports an explicit circuit reset', async () => {
+    let clock = 0;
+    let returnQuotaError = true;
+    let attempts = 0;
+    const circuitEvents = [];
+    const scheduler = createGeminiScheduler({
+      quotaCooldownMs: 1000,
+      onQuotaCircuitEvent: (event) => circuitEvents.push(event),
+      now: () => clock,
+      setTimer: (callback, delay) => ({
+        callback,
+        delay,
+        unref() {},
+      }),
+      clearTimer: () => {},
+    });
+    const service = createGeminiService(scheduler.schedule);
+    globalThis.fetch = async () => {
+      attempts += 1;
+      return returnQuotaError
+        ? makeResponse(429, '')
+        : makeResponse(200, commentaryJson(BALL.sequenceNumber));
+    };
+
+    await assert.rejects(
+      service.generateBallCommentary(BALL),
+      (error) => error.category === 'quota_exhausted'
+    );
+    await assert.rejects(
+      service.generateBallCommentary(BALL),
+      (error) => error.category === 'quota_circuit_open'
+    );
+    assert.equal(attempts, 1);
+
+    clock += 1000;
+    assert.equal(scheduler.getQuotaCircuitState().open, false);
+    returnQuotaError = false;
+    assert.equal(await service.generateBallCommentary(BALL), 'A batter hits a four.');
+    assert.equal(attempts, 2);
+
+    returnQuotaError = true;
+    await assert.rejects(
+      service.generateBallCommentary(BALL),
+      (error) => error.category === 'quota_exhausted'
+    );
+    assert.equal(scheduler.getQuotaCircuitState().open, true);
+
+    returnQuotaError = false;
+    assert.equal(scheduler.resetQuotaCircuit().open, false);
+    assert.equal(await service.generateBallCommentary(BALL), 'A batter hits a four.');
+    assert.equal(attempts, 4);
+    assert.deepEqual(
+      circuitEvents.filter((event) => event.state === 'closed').map((event) => event.reason),
+      ['cooldown_elapsed', 'manual_reset']
+    );
   });
 
   it('retries network failures and eventually returns successful commentary', async () => {
@@ -323,7 +420,7 @@ describe('Gemini request reliability', () => {
       startTimes.push(Date.now());
       attempts += 1;
       return attempts === 1
-        ? makeResponse(429, '', '0')
+        ? makeResponse(503, '', '0')
         : makeResponse(200, commentaryJson(BALL.sequenceNumber));
     };
 

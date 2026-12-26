@@ -95,9 +95,16 @@ delivery.
 
 Gemini requests share one server-process scheduler. It allows at most 10 requests in any
 rolling 60-second window, with commentary limited to 8 requests and one active commentary
-request at a time. Persisted deliveries are collected for up to 5.1 seconds and batched
+request at a time. Persisted deliveries are collected for up to 8 seconds and batched
 (up to four balls per request); each response is matched by sequence number, and
 queue/provider failures emit `commentary_unavailable` for affected balls.
+
+A Gemini HTTP 429 opens a server-process commentary quota circuit. Its cooldown defaults to
+24 hours and can be configured with `GEMINI_QUOTA_COOLDOWN_MS` (milliseconds) in the backend
+process environment. Admins can inspect the cooldown with `GET /api/admin/ai/commentary/quota`
+and reset it after quota recovery with `POST /api/admin/ai/commentary/quota/reset`; both
+endpoints require authentication and the admin role. The circuit pauses Gemini requests only;
+ball persistence and live delivery continue.
 
 Chat protects against abusive payloads and automated flooding while allowing sustained
 conversation. The default is 60 messages per user per 10 seconds and at most four identical

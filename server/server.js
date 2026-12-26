@@ -19,6 +19,7 @@ const Prediction = require('./models/Prediction');
 require('./models/ChatMessage');
 
 const authRoutes = require('./routes/authRoutes');
+const adminRoutes = require('./routes/adminRoutes');
 const matchRoutes = require('./routes/matchRoutes');
 const { attachLiveWebSocketServer } = require('./ws/liveSocket');
 const { startDemoSimulator, stopAllSimulators } = require('./engine/simulator');
@@ -42,6 +43,7 @@ app.get('/api/health', (req, res) => {
 
 // Phase 2 authentication routes
 app.use('/api/auth', authRoutes);
+app.use('/api/admin', adminRoutes);
 
 // Phase 3 live match routes
 app.use('/api/matches', matchRoutes);

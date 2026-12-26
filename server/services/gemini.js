@@ -15,7 +15,21 @@ const COMMENTARY_QUEUE_TIMEOUT_MS = 10000;
 const MAX_GEMINI_RETRIES = 2;
 const BASE_RETRY_DELAY_MS = 250;
 const MAX_RETRY_DELAY_MS = 2000;
-const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const DEFAULT_GEMINI_QUOTA_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const RETRYABLE_HTTP_STATUSES = new Set([500, 502, 503, 504]);
+
+function getConfiguredQuotaCooldownMs() {
+  const rawValue = process.env.GEMINI_QUOTA_COOLDOWN_MS;
+  if (rawValue === undefined || rawValue.trim() === '') {
+    return DEFAULT_GEMINI_QUOTA_COOLDOWN_MS;
+  }
+
+  const value = Number(rawValue);
+  if (!Number.isSafeInteger(value) || value < 1000) {
+    throw new Error('GEMINI_QUOTA_COOLDOWN_MS must be an integer of at least 1000.');
+  }
+  return value;
+}
 
 class AiServiceError extends Error {
   constructor(message, {
@@ -56,16 +70,27 @@ function createGeminiScheduler({
   maxQueuedRequests = MAX_QUEUED_GEMINI_REQUESTS,
   moderationQueueTimeoutMs = MODERATION_QUEUE_TIMEOUT_MS,
   commentaryQueueTimeoutMs = COMMENTARY_QUEUE_TIMEOUT_MS,
+  quotaCooldownMs = getConfiguredQuotaCooldownMs(),
+  onQuotaCircuitEvent = (event) => {
+    const log = event.state === 'open' ? console.warn : console.info;
+    log('Gemini quota circuit:', JSON.stringify(event));
+  },
   now = () => performance.now(),
   setTimer = setTimeout,
   clearTimer = clearTimeout,
 } = {}) {
+  if (!Number.isSafeInteger(quotaCooldownMs) || quotaCooldownMs < 1000) {
+    throw new RangeError('Gemini quota cooldown must be an integer of at least 1000 ms.');
+  }
+
   const queue = [];
   const requestStartTimes = [];
   const commentaryStartTimes = [];
   let activeRequests = 0;
   let activeCommentaryRequests = 0;
   let dispatchTimer = null;
+  let quotaCircuitUntil = 0;
+  let quotaCircuitReason = null;
 
   function pruneStarts(times, currentTime) {
     while (times.length > 0 && times[0] <= currentTime - rateWindowMs) {
@@ -91,6 +116,59 @@ function createGeminiScheduler({
     job.reject(new AiServiceError(message, { category }));
   }
 
+  function refreshQuotaCircuit() {
+    if (!quotaCircuitUntil || now() < quotaCircuitUntil) return;
+    quotaCircuitUntil = 0;
+    quotaCircuitReason = null;
+    onQuotaCircuitEvent({
+      state: 'closed',
+      reason: 'cooldown_elapsed',
+      cooldownMs: quotaCooldownMs,
+    });
+  }
+
+  function getQuotaCircuitState() {
+    refreshQuotaCircuit();
+    const remainingMs = Math.max(0, quotaCircuitUntil - now());
+    return {
+      open: remainingMs > 0,
+      reason: quotaCircuitReason,
+      cooldownMs: quotaCooldownMs,
+      remainingMs,
+    };
+  }
+
+  function openQuotaCircuit() {
+    refreshQuotaCircuit();
+    if (quotaCircuitUntil > now()) return;
+
+    quotaCircuitUntil = now() + quotaCooldownMs;
+    quotaCircuitReason = 'provider_http_429';
+    clearDispatchTimer();
+
+    const circuitError = new AiServiceError(
+      'Gemini quota circuit is open; request skipped.',
+      {
+        category: 'quota_circuit_open',
+        retryAfterMs: quotaCooldownMs,
+      }
+    );
+    for (const job of queue.splice(0)) {
+      clearJobTimer(job);
+      job.reject(circuitError);
+    }
+
+    onQuotaCircuitEvent({
+      state: 'open',
+      reason: quotaCircuitReason,
+      httpStatus: 429,
+      model: 'gemini-3.5-flash-lite',
+      cooldownMs: quotaCooldownMs,
+      remainingMs: quotaCooldownMs,
+      openedAt: new Date().toISOString(),
+    });
+  }
+
   function startJob(job, startedAt) {
     clearJobTimer(job);
     activeRequests += 1;
@@ -103,7 +181,12 @@ function createGeminiScheduler({
 
     Promise.resolve()
       .then(job.request)
-      .then(job.resolve, job.reject)
+      .then(job.resolve, (error) => {
+        if (error?.httpStatus === 429 || error?.category === 'quota_exhausted') {
+          openQuotaCircuit();
+        }
+        job.reject(error);
+      })
       .finally(() => {
         activeRequests -= 1;
         if (isCommentary) activeCommentaryRequests -= 1;
@@ -127,6 +210,8 @@ function createGeminiScheduler({
   }
 
   function pump() {
+    refreshQuotaCircuit();
+    if (quotaCircuitUntil > now()) return;
     if (dispatchTimer || activeRequests >= maxConcurrent) return;
 
     const currentTime = now();
@@ -174,6 +259,15 @@ function createGeminiScheduler({
 
   function schedule(request, { priority = 'commentary', timeoutMs } = {}) {
     return new Promise((resolve, reject) => {
+      const circuitState = getQuotaCircuitState();
+      if (circuitState.open) {
+        reject(new AiServiceError('Gemini quota circuit is open; request skipped.', {
+          category: 'quota_circuit_open',
+          retryAfterMs: circuitState.remainingMs,
+        }));
+        return;
+      }
+
       const isModeration = priority === 'moderation';
       const queueTimeout = timeoutMs ?? (
         isModeration ? moderationQueueTimeoutMs : commentaryQueueTimeoutMs
@@ -235,6 +329,23 @@ function createGeminiScheduler({
 
   return {
     schedule,
+    getQuotaCircuitState,
+    resetQuotaCircuit() {
+      const wasOpen = getQuotaCircuitState().open;
+      quotaCircuitUntil = 0;
+      quotaCircuitReason = null;
+      clearDispatchTimer();
+      if (wasOpen) {
+        onQuotaCircuitEvent({
+          state: 'closed',
+          reason: 'manual_reset',
+          cooldownMs: quotaCooldownMs,
+          remainingMs: 0,
+        });
+      }
+      pump();
+      return getQuotaCircuitState();
+    },
     getState() {
       const currentTime = now();
       pruneStarts(requestStartTimes, currentTime);
@@ -245,6 +356,7 @@ function createGeminiScheduler({
         queuedRequests: queue.length,
         requestsInWindow: requestStartTimes.length,
         commentaryRequestsInWindow: commentaryStartTimes.length,
+        quotaCircuit: getQuotaCircuitState(),
       };
     },
   };
@@ -306,11 +418,12 @@ async function requestGeminiText(apiKey, { systemInstruction, prompt, json, maxO
   }
 
   if (!response.ok) {
-    const retryable = RETRYABLE_HTTP_STATUSES.has(response.status);
+    const quotaExhausted = response.status === 429;
+    const retryable = !quotaExhausted && RETRYABLE_HTTP_STATUSES.has(response.status);
     throw new AiServiceError(`Gemini request failed with HTTP ${response.status}.`, {
       retryable,
       retryAfterMs: getRetryAfterMs(response),
-      category: 'provider_http_status',
+      category: quotaExhausted ? 'quota_exhausted' : 'provider_http_status',
       httpStatus: response.status,
     });
   }
@@ -526,6 +639,8 @@ module.exports = {
   AiServiceError,
   createGeminiScheduler,
   createGeminiService,
+  getQuotaCircuitState: geminiScheduler.getQuotaCircuitState,
+  resetQuotaCircuit: geminiScheduler.resetQuotaCircuit,
   moderateChatMessage: geminiService.moderateChatMessage,
   generateBallCommentary: geminiService.generateBallCommentary,
   generateBallCommentaries: geminiService.generateBallCommentaries,

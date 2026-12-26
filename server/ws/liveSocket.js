@@ -189,6 +189,8 @@ function attachLiveWebSocketServer(httpServer) {
         'provider_error',
         'provider_http_status',
         'provider_network_error',
+        'quota_circuit_open',
+        'quota_exhausted',
         'queue_expiry',
         'queue_overflow',
         'sequence_mismatch',

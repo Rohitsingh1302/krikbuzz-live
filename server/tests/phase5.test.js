@@ -38,6 +38,7 @@ let geminiResponder;
 let geminiRequests;
 let geminiHttpResponder;
 let originalGenerateBallCommentaries;
+let testGeminiScheduler;
 
 async function apiRequest(method, routePath, { body, token } = {}) {
   const response = await fetch(`${baseUrl}${routePath}`, {
@@ -92,15 +93,16 @@ describe('Phase 5 — Fan Chat and AI', () => {
     originalFetch = globalThis.fetch;
     originalGeminiApiKey = process.env.GEMINI_API_KEY;
     originalGenerateBallCommentaries = gemini.generateBallCommentaries;
-    const testScheduler = createGeminiScheduler({
+    testGeminiScheduler = createGeminiScheduler({
       rateWindowMs: 60000,
       maxRequestsPerWindow: 1000,
       maxCommentaryRequestsPerWindow: 1000,
       maxConcurrent: 2,
       maxConcurrentCommentary: 1,
       maxQueuedRequests: 32,
+      quotaCooldownMs: 10000,
     });
-    const testGemini = createGeminiService(testScheduler.schedule);
+    const testGemini = createGeminiService(testGeminiScheduler.schedule);
     gemini.generateBallCommentaries = testGemini.generateBallCommentaries;
     process.env.GEMINI_API_KEY = 'unit-test-key';
     geminiRequests = [];
@@ -233,6 +235,34 @@ describe('Phase 5 — Fan Chat and AI', () => {
       body: { text: 'Hello fans' },
     });
     assert.equal(adminAttempt.status, 403);
+  });
+
+  it('restricts quota inspection and reset to admins', async () => {
+    const anonymousStatus = await apiRequest('GET', '/api/admin/ai/commentary/quota');
+    assert.equal(anonymousStatus.status, 401);
+
+    const fanStatus = await apiRequest('GET', '/api/admin/ai/commentary/quota', {
+      token: fanToken,
+    });
+    assert.equal(fanStatus.status, 403);
+
+    const adminStatus = await apiRequest('GET', '/api/admin/ai/commentary/quota', {
+      token: adminToken,
+    });
+    assert.equal(adminStatus.status, 200);
+    assert.equal(adminStatus.json.circuit.open, false);
+    assert.equal(Object.prototype.hasOwnProperty.call(adminStatus.json.circuit, 'apiKey'), false);
+
+    const fanReset = await apiRequest('POST', '/api/admin/ai/commentary/quota/reset', {
+      token: fanToken,
+    });
+    assert.equal(fanReset.status, 403);
+
+    const adminReset = await apiRequest('POST', '/api/admin/ai/commentary/quota/reset', {
+      token: adminToken,
+    });
+    assert.equal(adminReset.status, 200);
+    assert.equal(adminReset.json.circuit.open, false);
   });
 
   it('persists fan messages without marking them as AI moderated', async () => {
@@ -655,6 +685,77 @@ describe('Phase 5 — Fan Chat and AI', () => {
         false
       );
     } finally {
+      geminiHttpResponder = null;
+      ws.close();
+    }
+  });
+
+  it('keeps persisted balls and WebSocket delivery working after a quota 429 opens the circuit', async () => {
+    let attempts = 0;
+    geminiHttpResponder = async () => {
+      attempts += 1;
+      return {
+        ok: false,
+        status: 429,
+        headers: { get: () => null },
+      };
+    };
+
+    const beforeMatch = await Match.findById(MATCH_ID).lean();
+    const firstSequence = beforeMatch.lastSequenceNumber + 1;
+    const { ws, messages } = await connectWs(
+      `${wsBaseUrl}?token=${fanToken}&matchId=${MATCH_ID}&since=${beforeMatch.lastSequenceNumber}`
+    );
+    try {
+      await waitFor(() => messages.some((message) => message.type === 'replay_complete'));
+      const deliveries = await Promise.all(
+        Array.from({ length: 4 }, (_, index) =>
+          apiRequest('POST', `/api/matches/${MATCH_ID}/deliveries`, {
+            token: adminToken,
+            body: { batter: 'D. Batter', bowler: 'E. Bowler', runs: index + 1 },
+          })
+        )
+      );
+      assert.ok(deliveries.every((result) => result.status === 201));
+
+      for (let offset = 0; offset < 4; offset += 1) {
+        const sequenceNumber = firstSequence + offset;
+        await waitFor(() => messages.some((message) =>
+          message.type === 'ball' && message.sequenceNumber === sequenceNumber
+        ));
+        await waitFor(() => messages.some((message) =>
+          message.type === 'commentary_unavailable'
+          && message.sequenceNumber === sequenceNumber
+        ));
+      }
+      assert.equal(attempts, 1);
+
+      const fifthDelivery = await apiRequest('POST', `/api/matches/${MATCH_ID}/deliveries`, {
+        token: adminToken,
+        body: { batter: 'D. Batter', bowler: 'E. Bowler', runs: 1 },
+      });
+      assert.equal(fifthDelivery.status, 201);
+      const fifthSequence = firstSequence + 4;
+      await waitFor(() => messages.some((message) =>
+        message.type === 'ball' && message.sequenceNumber === fifthSequence
+      ));
+      await waitFor(() => messages.some((message) =>
+        message.type === 'commentary_unavailable'
+        && message.sequenceNumber === fifthSequence
+      ), 12000);
+      assert.equal(attempts, 1);
+
+      const savedBalls = await Ball.find({
+        matchId: MATCH_ID,
+        sequenceNumber: { $gte: firstSequence, $lte: fifthSequence },
+      }).sort({ sequenceNumber: 1 }).lean();
+      assert.equal(savedBalls.length, 5);
+      assert.equal(savedBalls[4].sequenceNumber, fifthSequence);
+      const currentMatch = await apiRequest('GET', `/api/matches/${MATCH_ID}`);
+      assert.equal(currentMatch.json.scoreboard.lastSequenceNumber, fifthSequence);
+      assert.equal(currentMatch.json.scoreboard.currentScore, beforeMatch.currentScore + 11);
+    } finally {
+      testGeminiScheduler.resetQuotaCircuit();
       geminiHttpResponder = null;
       ws.close();
     }
