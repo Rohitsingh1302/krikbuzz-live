@@ -18,12 +18,33 @@ const MAX_RETRY_DELAY_MS = 2000;
 const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 class AiServiceError extends Error {
-  constructor(message, { retryable = false, retryAfterMs = 0 } = {}) {
+  constructor(message, {
+    retryable = false,
+    retryAfterMs = 0,
+    category = 'provider_error',
+    httpStatus,
+    causeName,
+    causeCode,
+  } = {}) {
     super(message);
     this.name = 'AiServiceError';
     this.retryable = retryable;
     this.retryAfterMs = retryAfterMs;
+    this.category = category;
+    if (httpStatus !== undefined) this.httpStatus = httpStatus;
+    if (causeName) this.causeName = causeName;
+    if (causeCode) this.causeCode = causeCode;
   }
+}
+
+function getSafeErrorMetadata(error) {
+  const causeCode = error?.cause?.code || error?.code;
+  return {
+    causeName: typeof error?.name === 'string' ? error.name : undefined,
+    causeCode: typeof causeCode === 'string' && /^[A-Z0-9_]+$/.test(causeCode)
+      ? causeCode
+      : undefined,
+  };
 }
 
 function createGeminiScheduler({
@@ -65,9 +86,9 @@ function createGeminiScheduler({
     }
   }
 
-  function rejectQueuedJob(job, message) {
+  function rejectQueuedJob(job, message, category = 'queue_expiry') {
     clearJobTimer(job);
-    job.reject(new AiServiceError(message));
+    job.reject(new AiServiceError(message, { category }));
   }
 
   function startJob(job, startedAt) {
@@ -112,7 +133,11 @@ function createGeminiScheduler({
     for (let index = queue.length - 1; index >= 0; index -= 1) {
       if (queue[index].deadline <= currentTime) {
         const [expired] = queue.splice(index, 1);
-        rejectQueuedJob(expired, 'Gemini request expired while waiting in the queue.');
+        rejectQueuedJob(
+          expired,
+          'Gemini request expired while waiting in the queue.',
+          'queue_expiry'
+        );
       }
     }
     if (queue.length === 0) return;
@@ -134,7 +159,11 @@ function createGeminiScheduler({
 
     queue.shift();
     if (job.deadline <= currentTime) {
-      rejectQueuedJob(job, 'Gemini request expired while waiting in the queue.');
+      rejectQueuedJob(
+        job,
+        'Gemini request expired while waiting in the queue.',
+        'queue_expiry'
+      );
       pump();
       return;
     }
@@ -172,9 +201,15 @@ function createGeminiScheduler({
         }
         if (commentaryIndex !== -1) {
           const [evicted] = queue.splice(commentaryIndex, 1);
-          rejectQueuedJob(evicted, 'Commentary request dropped to prioritize chat moderation.');
+          rejectQueuedJob(
+            evicted,
+            'Commentary request dropped to prioritize chat moderation.',
+            'queue_overflow'
+          );
         } else {
-          reject(new AiServiceError('Gemini request queue is full.'));
+          reject(new AiServiceError('Gemini request queue is full.', {
+            category: 'queue_overflow',
+          }));
           return;
         }
       }
@@ -186,7 +221,11 @@ function createGeminiScheduler({
         const index = queue.indexOf(job);
         if (index === -1) return;
         queue.splice(index, 1);
-        rejectQueuedJob(job, 'Gemini request expired while waiting in the queue.');
+        rejectQueuedJob(
+          job,
+          'Gemini request expired while waiting in the queue.',
+          'queue_expiry'
+        );
         clearDispatchTimer();
         pump();
       }, queueTimeout);
@@ -214,7 +253,9 @@ function createGeminiScheduler({
 function getApiKey() {
   const apiKey = process.env.GEMINI_API_KEY ? process.env.GEMINI_API_KEY.trim() : '';
   if (!apiKey || /^(your_|replace|changeme|placeholder)/i.test(apiKey)) {
-    throw new AiServiceError('GEMINI_API_KEY is not configured.');
+    throw new AiServiceError('GEMINI_API_KEY is not configured.', {
+      category: 'configuration',
+    });
   }
   return apiKey;
 }
@@ -252,10 +293,16 @@ async function requestGeminiText(apiKey, { systemInstruction, prompt, json, maxO
       }),
       signal: AbortSignal.timeout(10000),
     });
-  } catch {
-    throw new AiServiceError('Gemini network request failed or timed out.', {
-      retryable: true,
-    });
+  } catch (error) {
+    const timedOut = error?.name === 'AbortError' || error?.name === 'TimeoutError';
+    throw new AiServiceError(
+      timedOut ? 'Gemini request timed out.' : 'Gemini network request failed.',
+      {
+        retryable: true,
+        category: timedOut ? 'timeout' : 'provider_network_error',
+        ...getSafeErrorMetadata(error),
+      }
+    );
   }
 
   if (!response.ok) {
@@ -263,6 +310,8 @@ async function requestGeminiText(apiKey, { systemInstruction, prompt, json, maxO
     throw new AiServiceError(`Gemini request failed with HTTP ${response.status}.`, {
       retryable,
       retryAfterMs: getRetryAfterMs(response),
+      category: 'provider_http_status',
+      httpStatus: response.status,
     });
   }
 
@@ -271,17 +320,31 @@ async function requestGeminiText(apiKey, { systemInstruction, prompt, json, maxO
     payload = await response.json();
   } catch (err) {
     const timedOut = err?.name === 'AbortError' || err?.name === 'TimeoutError';
-    throw new AiServiceError('Gemini returned an invalid response.', {
-      retryable: timedOut,
+    throw new AiServiceError(
+      timedOut ? 'Gemini response timed out.' : 'Gemini returned an invalid response.',
+      {
+        retryable: timedOut,
+        category: timedOut ? 'timeout' : 'invalid_response',
+        ...getSafeErrorMetadata(err),
+      }
+    );
+  }
+
+  const parts = payload?.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) {
+    throw new AiServiceError('Gemini returned an invalid response structure.', {
+      category: 'invalid_response',
     });
   }
 
-  const text = payload?.candidates?.[0]?.content?.parts
-    ?.map((part) => part.text || '')
+  const text = parts
+    .map((part) => (typeof part?.text === 'string' ? part.text : ''))
     .join('')
     .trim();
   if (!text) {
-    throw new AiServiceError('Gemini returned no generated content.');
+    throw new AiServiceError('Gemini returned no generated content.', {
+      category: 'invalid_response',
+    });
   }
 
   return text;
@@ -341,10 +404,14 @@ function createGeminiService(scheduleRequest) {
     try {
       result = JSON.parse(response);
     } catch {
-      throw new AiServiceError('Gemini moderation returned an invalid response.');
+      throw new AiServiceError('Gemini moderation returned an invalid response.', {
+        category: 'invalid_response',
+      });
     }
     if (!result || typeof result.allowed !== 'boolean') {
-      throw new AiServiceError('Gemini moderation returned an invalid response.');
+      throw new AiServiceError('Gemini moderation returned an invalid response.', {
+        category: 'invalid_response',
+      });
     }
     return result.allowed;
   }
@@ -352,12 +419,16 @@ function createGeminiService(scheduleRequest) {
   async function generateBallCommentaries(balls) {
     if (!Array.isArray(balls) || balls.length === 0) return [];
     if (balls.length > MAX_COMMENTARY_BATCH_SIZE) {
-      throw new AiServiceError(`Commentary batches cannot exceed ${MAX_COMMENTARY_BATCH_SIZE} balls.`);
+      throw new AiServiceError(`Commentary batches cannot exceed ${MAX_COMMENTARY_BATCH_SIZE} balls.`, {
+        category: 'invalid_response',
+      });
     }
 
     const records = balls.map((ball) => {
       if (!Number.isInteger(ball.sequenceNumber)) {
-        throw new AiServiceError('Commentary ball is missing a valid sequence number.');
+        throw new AiServiceError('Commentary ball is missing a valid sequence number.', {
+          category: 'sequence_mismatch',
+        });
       }
       return {
         sequenceNumber: ball.sequenceNumber,
@@ -377,7 +448,9 @@ function createGeminiService(scheduleRequest) {
 
     const expectedSequences = new Set(records.map((record) => record.sequenceNumber));
     if (expectedSequences.size !== records.length) {
-      throw new AiServiceError('Commentary batch contains duplicate sequence numbers.');
+      throw new AiServiceError('Commentary batch contains duplicate sequence numbers.', {
+        category: 'sequence_mismatch',
+      });
     }
 
     const response = await generateGeminiText({
@@ -393,25 +466,37 @@ function createGeminiService(scheduleRequest) {
     try {
       parsed = JSON.parse(response);
     } catch {
-      throw new AiServiceError('Gemini commentary returned an invalid response.');
+      throw new AiServiceError('Gemini commentary returned an invalid response.', {
+        category: 'invalid_response',
+      });
     }
 
     if (!parsed || !Array.isArray(parsed.commentaries)
       || parsed.commentaries.length !== records.length) {
-      throw new AiServiceError('Gemini commentary did not return one line per ball.');
+      throw new AiServiceError('Gemini commentary did not return one line per ball.', {
+        category: 'invalid_response',
+      });
     }
 
     const commentaryBySequence = new Map();
     for (const item of parsed.commentaries) {
       if (!item || !expectedSequences.has(item.sequenceNumber)
-        || commentaryBySequence.has(item.sequenceNumber)
-        || typeof item.commentary !== 'string') {
-        throw new AiServiceError('Gemini commentary returned invalid sequence mappings.');
+        || commentaryBySequence.has(item.sequenceNumber)) {
+        throw new AiServiceError('Gemini commentary returned invalid sequence mappings.', {
+          category: 'sequence_mismatch',
+        });
+      }
+      if (typeof item.commentary !== 'string') {
+        throw new AiServiceError('Gemini commentary returned an invalid line.', {
+          category: 'invalid_response',
+        });
       }
 
       const line = item.commentary.replace(/\s+/g, ' ').trim().slice(0, MAX_COMMENTARY_LENGTH);
       if (!line) {
-        throw new AiServiceError('Gemini returned empty commentary.');
+        throw new AiServiceError('Gemini returned empty commentary.', {
+          category: 'invalid_response',
+        });
       }
       commentaryBySequence.set(item.sequenceNumber, line);
     }

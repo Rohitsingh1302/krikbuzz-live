@@ -2,7 +2,7 @@ function createCommentaryBatcher({
   generateBatch,
   onResult,
   onError = () => {},
-  windowMs = 5100,
+  windowMs = 8000,
   maxBatchSize = 4,
   maxPendingBalls = 32,
   setTimer = setTimeout,
@@ -16,6 +16,12 @@ function createCommentaryBatcher({
   let pendingGroup = null;
   let flushTimer = null;
   let closed = false;
+
+  function createBatchError(message, category) {
+    const error = new Error(message);
+    error.category = category;
+    return error;
+  }
 
   function reportUnavailable(ball, error) {
     try {
@@ -45,17 +51,27 @@ function createCommentaryBatcher({
       .then(() => generateBatch(batch))
       .then((results) => {
         if (!Array.isArray(results) || results.length !== batch.length) {
-          throw new Error('Commentary batch did not return one result per ball.');
+          throw createBatchError(
+            'Commentary batch did not return one result per ball.',
+            'invalid_response'
+          );
         }
 
         const bySequence = new Map();
         const expected = new Set(batch.map((ball) => ball.sequenceNumber));
         for (const result of results) {
           if (!result || !expected.has(result.sequenceNumber)
-            || bySequence.has(result.sequenceNumber)
-            || typeof result.commentary !== 'string'
-            || !result.commentary.trim()) {
-            throw new Error('Commentary batch returned invalid sequence mappings.');
+            || bySequence.has(result.sequenceNumber)) {
+            throw createBatchError(
+              'Commentary batch returned invalid sequence mappings.',
+              'sequence_mismatch'
+            );
+          }
+          if (typeof result.commentary !== 'string' || !result.commentary.trim()) {
+            throw createBatchError(
+              'Commentary batch returned an empty or invalid commentary line.',
+              'invalid_response'
+            );
           }
           bySequence.set(result.sequenceNumber, result.commentary);
         }
@@ -71,6 +87,7 @@ function createCommentaryBatcher({
             onResult({ ...entry, unavailable: false })
           } catch (error) {
             onError(error, [entry.ball])
+            reportUnavailable(entry.ball)
           }
         }
       })
@@ -82,7 +99,10 @@ function createCommentaryBatcher({
 
   function enqueue(ball) {
     if (closed) {
-      reportUnavailable(ball, new Error('Commentary batcher is closed.'));
+      reportUnavailable(
+        ball,
+        createBatchError('Commentary batcher is closed.', 'batcher_closed')
+      );
       return false;
     }
 
@@ -90,7 +110,7 @@ function createCommentaryBatcher({
     if (pendingBalls.length > 0 && group !== pendingGroup) flush();
 
     if (pendingBalls.length >= maxPendingBalls) {
-      const error = new Error('Commentary queue is full.');
+      const error = createBatchError('Commentary queue is full.', 'queue_overflow');
       reportUnavailable(ball, error);
       return false;
     }

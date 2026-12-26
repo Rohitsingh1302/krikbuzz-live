@@ -101,10 +101,17 @@ describe('commentary batching', () => {
       windowMs: 1000,
       maxBatchSize: 2,
       generateBatch: async () => {
-        throw new Error('provider is unavailable');
+        const error = new Error('Gemini request failed with HTTP 503.');
+        error.category = 'provider_http_status';
+        error.httpStatus = 503;
+        throw error;
       },
       onResult: observed.onResult,
-      onError: (error) => errors.push(error.message),
+      onError: (error, batch) => errors.push({
+        category: error.category,
+        httpStatus: error.httpStatus,
+        sequenceNumbers: batch.map((ball) => ball.sequenceNumber),
+      }),
     });
 
     batcher.enqueue(makeBall(3));
@@ -115,12 +122,34 @@ describe('commentary batching', () => {
     assert.ok(results.every((result) =>
       result.unavailable && result.reason === 'Commentary is temporarily unavailable.'
     ));
-    assert.deepEqual(errors, ['provider is unavailable']);
+    assert.deepEqual(errors, [{
+      category: 'provider_http_status',
+      httpStatus: 503,
+      sequenceNumbers: [3, 4],
+    }]);
+    batcher.close();
+  });
+
+  it('uses the default 8-second batch window', () => {
+    let scheduledDelay;
+    const batcher = createCommentaryBatcher({
+      generateBatch: async () => [],
+      onResult: () => {},
+      setTimer: (_callback, delay) => {
+        scheduledDelay = delay;
+        return { unref() {} };
+      },
+      clearTimer: () => {},
+    });
+
+    batcher.enqueue(makeBall(12));
+    assert.equal(scheduledDelay, 8000);
     batcher.close();
   });
 
   it('bounds unflushed commentary and reports overflow instead of retaining it', async () => {
     const observed = resultsPromise(2);
+    const errors = [];
     const batcher = createCommentaryBatcher({
       windowMs: 1000,
       maxBatchSize: 4,
@@ -130,6 +159,10 @@ describe('commentary batching', () => {
         commentary: 'A line based on the ball.',
       })),
       onResult: observed.onResult,
+      onError: (error, batch) => errors.push({
+        category: error.category,
+        sequenceNumbers: batch.map((ball) => ball.sequenceNumber),
+      }),
     });
 
     assert.equal(batcher.enqueue(makeBall(5)), true);
@@ -140,6 +173,10 @@ describe('commentary batching', () => {
 
     assert.equal(results.find((result) => result.ball.sequenceNumber === 6).unavailable, true);
     assert.equal(results.find((result) => result.ball.sequenceNumber === 5).unavailable, false);
+    assert.deepEqual(errors, [{
+      category: 'queue_overflow',
+      sequenceNumbers: [6],
+    }]);
     batcher.close();
   });
 

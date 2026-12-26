@@ -1238,8 +1238,13 @@
 }
 
 .commentary-entry.unavailable {
+  padding: 7px 9px;
   border-left-color: #829087;
   background: #191f1c;
+}
+
+.commentary-entry.unavailable p {
+  margin-top: 2px;
 }
 
 .commentary-entry.unavailable .commentary-sequence,

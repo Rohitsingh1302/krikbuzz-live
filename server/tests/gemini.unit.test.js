@@ -130,6 +130,34 @@ describe('Gemini request reliability', () => {
     assert.equal(attempts, 2);
   });
 
+  it('classifies an exhausted provider timeout', async () => {
+    const { service } = createFastService();
+    let attempts = 0;
+    globalThis.fetch = async () => {
+      attempts += 1;
+      const timeoutError = new Error('simulated timeout');
+      timeoutError.name = 'TimeoutError';
+      throw timeoutError;
+    };
+
+    await assert.rejects(
+      service.generateBallCommentary(BALL),
+      (error) => error.category === 'timeout' && error.causeName === 'TimeoutError'
+    );
+    assert.equal(attempts, 3);
+  });
+
+  it('classifies malformed provider output as invalid response', async () => {
+    const { service } = createFastService();
+    globalThis.fetch = async () => makeResponse(200, 'not json');
+
+    await assert.rejects(
+      service.generateBallCommentary(BALL),
+      (error) => error.category === 'invalid_response'
+        && /invalid response/.test(error.message)
+    );
+  });
+
   it('stops after the configured retry limit when the provider keeps returning 503', async () => {
     const { service } = createFastService();
     let attempts = 0;
@@ -140,7 +168,10 @@ describe('Gemini request reliability', () => {
 
     await assert.rejects(
       service.generateBallCommentary(BALL),
-      (err) => err.message === 'Gemini request failed with HTTP 503.' && err.retryable
+      (err) => err.message === 'Gemini request failed with HTTP 503.'
+        && err.retryable
+        && err.category === 'provider_http_status'
+        && err.httpStatus === 503
     );
     assert.equal(attempts, 3);
   });
@@ -170,7 +201,8 @@ describe('Gemini request reliability', () => {
     globalThis.fetch = async () => makeResponse(200, commentaryJson(BALL.sequenceNumber + 1));
     await assert.rejects(
       service.generateBallCommentary(BALL),
-      /invalid sequence mappings/
+      (err) => /invalid sequence mappings/.test(err.message)
+        && err.category === 'sequence_mismatch'
     );
   });
 
@@ -399,7 +431,11 @@ describe('Gemini request reliability', () => {
     await new Promise((resolve) => setImmediate(resolve));
 
     const expiredCommentary = scheduler.schedule(() => {}, { priority: 'commentary' });
-    await assert.rejects(expiredCommentary, /expired while waiting/);
+    await assert.rejects(
+      expiredCommentary,
+      (error) => /expired while waiting/.test(error.message)
+        && error.category === 'queue_expiry'
+    );
     const expiredModeration = scheduler.schedule(() => {}, { priority: 'moderation' });
     await assert.rejects(expiredModeration, /expired while waiting/);
 
@@ -422,7 +458,11 @@ describe('Gemini request reliability', () => {
     }));
     await new Promise((resolve) => setImmediate(resolve));
     const expired = scheduler.schedule(() => {});
-    await assert.rejects(expired, /expired while waiting/);
+    await assert.rejects(
+      expired,
+      (error) => /expired while waiting/.test(error.message)
+        && error.category === 'queue_expiry'
+    );
     releaseActive();
     await active;
   });
@@ -446,7 +486,10 @@ describe('Gemini request reliability', () => {
 
     assert.equal(maxActive, 1);
     assert.equal(rejected.length, 7);
-    assert.ok(rejected.every((result) => result.reason.message === 'Gemini request queue is full.'));
+    assert.ok(rejected.every((result) =>
+      result.reason.message === 'Gemini request queue is full.'
+      && result.reason.category === 'queue_overflow'
+    ));
     assert.equal(results.length - rejected.length, 33);
   });
 });

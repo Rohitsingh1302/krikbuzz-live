@@ -159,7 +159,6 @@ function attachLiveWebSocketServer(httpServer) {
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
   const matchRooms = new Map(); // matchId -> Set<clientContext>
   let closed = false;
-  let lastCommentaryError = null;
   const commentaryBatcher = createCommentaryBatcher({
     generateBatch: (balls) => gemini.generateBallCommentaries(balls),
     onResult: ({ ball, commentary, unavailable, reason }) => {
@@ -174,7 +173,6 @@ function attachLiveWebSocketServer(httpServer) {
         return;
       }
 
-      lastCommentaryError = null;
       emitCommentary({
         type: 'commentary',
         matchId: ball.matchId,
@@ -183,11 +181,33 @@ function attachLiveWebSocketServer(httpServer) {
         text: commentary,
       });
     },
-    onError: (err) => {
-      if (lastCommentaryError !== err.message) {
-        console.error('Ball commentary generation failed:', err.message);
-        lastCommentaryError = err.message;
-      }
+    onError: (err, batch) => {
+      const diagnosticCategories = new Set([
+        'batcher_closed',
+        'configuration',
+        'invalid_response',
+        'provider_error',
+        'provider_http_status',
+        'provider_network_error',
+        'queue_expiry',
+        'queue_overflow',
+        'sequence_mismatch',
+        'timeout',
+      ]);
+      const category = diagnosticCategories.has(err?.category)
+        ? err.category
+        : 'commentary_generation_failure';
+      const diagnostic = {
+        category,
+        sequenceNumbers: (batch || [])
+          .map((ball) => ball.sequenceNumber)
+          .filter(Number.isInteger),
+      };
+      if (Number.isInteger(err?.httpStatus)) diagnostic.httpStatus = err.httpStatus;
+      if (typeof err?.message === 'string') diagnostic.error = err.message;
+      if (err?.causeName) diagnostic.causeName = err.causeName;
+      if (err?.causeCode) diagnostic.causeCode = err.causeCode;
+      console.error('Ball commentary batch failed:', JSON.stringify(diagnostic));
     },
   });
 

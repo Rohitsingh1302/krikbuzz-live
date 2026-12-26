@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiRequest, createMatchSocketUrl } from './api.js'
+import { groupCommentaryEntries } from './commentaryGroups.js'
 
 const MATCH_ID = 'demo'
 const BUCKETS = ['0-5', '6-10', '11+']
@@ -415,6 +416,8 @@ function FanChat({ token, messages, setMessages, connection }) {
 }
 
 function Commentary({ entries }) {
+  const groupedEntries = groupCommentaryEntries(entries)
+
   return (
     <section className="panel commentary-panel" aria-labelledby="commentary-heading">
       <div className="panel-heading">
@@ -428,12 +431,30 @@ function Commentary({ entries }) {
         <div className="commentary-empty">Commentary will appear as the match unfolds.</div>
       ) : (
         <ol className="commentary-list" aria-live="polite">
-          {entries.map((entry) => (
-            <li className={entry.unavailable ? 'commentary-entry unavailable' : 'commentary-entry'} key={entry.sequenceNumber}>
-              <span className="commentary-sequence">BALL {entry.sequenceNumber}</span>
-              <p>{entry.unavailable ? entry.reason : entry.text}</p>
-            </li>
-          ))}
+          {groupedEntries.map((item) => {
+            if (item.kind === 'unavailable') {
+              const label = item.startSequence === item.endSequence
+                ? `BALL ${item.startSequence}`
+                : `BALLS ${item.startSequence}–${item.endSequence}`
+              return (
+                <li
+                  className="commentary-entry unavailable"
+                  key={`unavailable-${item.startSequence}-${item.endSequence}`}
+                >
+                  <span className="commentary-sequence">{label}</span>
+                  <p>{item.reason || 'Commentary is temporarily unavailable.'}</p>
+                </li>
+              )
+            }
+
+            const { entry } = item
+            return (
+              <li className="commentary-entry" key={`commentary-${entry.sequenceNumber}`}>
+                <span className="commentary-sequence">BALL {entry.sequenceNumber}</span>
+                <p>{entry.text}</p>
+              </li>
+            )
+          })}
         </ol>
       )}
     </section>
