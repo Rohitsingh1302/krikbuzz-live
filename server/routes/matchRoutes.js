@@ -22,7 +22,10 @@ const {
   getUserPredictions,
   getMatchLeaderboard,
 } = require('../engine/predictions');
-const { ChatError, createChatMessage } = require('../services/matchChat');
+const {
+  ChatError,
+  createChatMessage,
+} = require('../services/matchChat');
 const { AskMatchError, answerMatchQuestion } = require('../services/askMatch');
 
 const router = express.Router();
@@ -107,26 +110,21 @@ router.get('/:matchId/balls', async (req, res) => {
   }
 });
 
-// POST /api/matches/:matchId/chat — Fan-only moderated match chat
+// POST /api/matches/:matchId/chat — Fan-only match chat
 router.post('/:matchId/chat', requireAuth, requireRole('fan'), async (req, res) => {
-  const { text } = req.body || {};
-  if (typeof text !== 'string' || !text.trim() || text.trim().length > 500) {
-    return res.status(400).json({
-      success: false,
-      message: 'text must be a non-empty string of at most 500 characters.',
-    });
-  }
-
   try {
-    const message = await createChatMessage({
+    const { message, created } = await createChatMessage({
       matchId: req.params.matchId,
       user: req.user,
-      text: text.trim(),
+      text: req.body?.text,
+      clientMessageId: req.body?.clientMessageId,
     });
-    emitChatMessage({
-      type: 'chat_message',
-      ...message,
-    });
+    if (created) {
+      emitChatMessage({
+        type: 'chat_message',
+        ...message,
+      });
+    }
     return res.status(201).json({
       success: true,
       message,

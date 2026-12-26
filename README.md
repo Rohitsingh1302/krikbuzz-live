@@ -2,7 +2,7 @@
 
 A real-time cricket match platform built with React, Vite, Node.js, and Express.
 
-> **Current status:** Milestone 1 (Backend Foundation) — basic Express server with CORS, JSON parsing, environment variable support, and a `/api/health` endpoint. Authentication, MongoDB, WebSockets, and AI features are planned for upcoming milestones.
+> **Current status:** Phase 6 — the React frontend connects to the existing authentication, live match, prediction, leaderboard, chat, commentary, and Ask Match APIs.
 
 ## Project Structure
 
@@ -64,8 +64,7 @@ Expected response (`200 OK`):
 
 ```json
 {
-  "status": "ok",
-  "message": "Krikbuzz Live backend is running!"
+  "status": "ok"
 }
 ```
 
@@ -79,15 +78,35 @@ npm run dev
 ```
 
 Vite will print the local URL (typically `http://localhost:5173`) where you can view the React app.
+The client uses `http://localhost:5000` for the backend by default. To use a different backend,
+set `VITE_API_BASE_URL` in the client process environment before running Vite. The frontend
+uses the same base URL for REST requests and its authenticated `/ws` connection.
+
+See [client/README.md](client/README.md) for frontend details and build commands.
 
 ## Phase 5 — Fan Chat and Match AI
 
-Configure `GEMINI_API_KEY` in the project-root `.env` file to enable AI chat moderation
-and asynchronous ball commentary. Do not commit the key. If it is missing, chat returns
-HTTP 503 rather than accepting an unmoderated message; commentary failures are logged
-and reported per ball without interrupting ball persistence or live delivery. Gemini
-requests are concurrency-limited and transient provider/network failures receive at
-most two short retries.
+Configure `GEMINI_API_KEY` in the project-root `.env` file to enable asynchronous ball
+commentary. Do not commit the key. Chat delivery does not call Gemini: authenticated fans'
+messages are validated, persisted in MongoDB, and then broadcast to the matching WebSocket
+room. Gemini outages, rate limits, and timeouts therefore do not interrupt chat.
+Commentary failures are reported per ball without interrupting score persistence or live
+delivery.
+
+Gemini requests share one server-process scheduler. It allows at most 10 requests in any
+rolling 60-second window, with commentary limited to 8 requests and one active commentary
+request at a time. Persisted deliveries are collected for up to 5.1 seconds and batched
+(up to four balls per request); each response is matched by sequence number, and
+queue/provider failures emit `commentary_unavailable` for affected balls.
+
+Chat protects against abusive payloads and automated flooding while allowing sustained
+conversation. The default is 60 messages per user per 10 seconds and at most four identical
+messages per window. Configure `CHAT_RATE_WINDOW_MS`, `CHAT_MAX_MESSAGES_PER_WINDOW`, and
+`CHAT_MAX_IDENTICAL_MESSAGES_PER_WINDOW` in the backend process environment to adjust
+these thresholds. The browser sends an idempotency key so retrying an accepted message
+does not persist or broadcast it twice. New WebSocket subscriptions receive the latest
+100 messages; reconnecting clients pass their last message ID and timestamp to replay
+missed messages in chronological order.
 
 To opt in to live Gemini checks from the `server/` directory, run:
 
@@ -98,8 +117,10 @@ node --test tests/gemini.integration.test.js
 
 These tests use the key from the root `.env` and consume Gemini API quota.
 
-- `POST /api/matches/:id/chat` — authenticated fans submit `{ "text": "..." }`.
-  Accepted messages are stored and broadcast as WebSocket `chat_message` events.
+- `POST /api/matches/:id/chat` — authenticated fans submit `{ "text": "...",
+  "clientMessageId": "..." }` (the idempotency key is optional for existing clients).
+  Saved messages are broadcast as WebSocket `chat_message` events and replayed from
+  MongoDB when fans reconnect.
 - `POST /api/matches/:id/ask` — submit `{ "question": "..." }`. Answers are derived
   from stored match and ball records; unsupported or unavailable facts are reported
   as unavailable rather than guessed.

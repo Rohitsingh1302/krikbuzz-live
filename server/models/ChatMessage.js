@@ -20,15 +20,23 @@ const chatMessageSchema = new mongoose.Schema(
       trim: true,
       maxlength: [500, 'Message cannot exceed 500 characters'],
     },
-    moderationStatus: {
+    clientMessageId: {
       type: String,
-      enum: ['pending', 'approved', 'flagged', 'removed'],
-      default: 'approved',
+      maxlength: 100,
     },
   },
   {
     timestamps: true,
   }
 );
+
+chatMessageSchema.index(
+  { userId: 1, matchId: 1, clientMessageId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientMessageId: { $type: 'string' } },
+  }
+);
+chatMessageSchema.index({ matchId: 1, createdAt: 1, _id: 1 });
 
 module.exports = mongoose.model('ChatMessage', chatMessageSchema);

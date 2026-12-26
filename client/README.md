@@ -1,16 +1,36 @@
-# React + Vite
+# Krikbuzz Live frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+The React + Vite client connects to the existing Express API. It loads the `demo`
+match automatically after sign-in and uses the logged-in account's server-provided
+role to show fan features or admin simulation controls.
 
-Currently, two official plugins are available:
+## Run locally
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+Start the backend from `server/`:
 
-## React Compiler
+```powershell
+npm.cmd run dev
+```
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+In another terminal, start the frontend from `client/`:
 
-## Expanding the Oxlint configuration
+```powershell
+npm.cmd run dev
+```
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+Open the Vite URL shown in the terminal, normally `http://localhost:5173`.
+The default API base is `http://localhost:5000`. To use another backend, set
+`VITE_API_BASE_URL` before starting Vite. The WebSocket endpoint is derived from
+the same URL.
+
+## Production build
+
+```powershell
+npm.cmd run build
+```
+
+The frontend includes account signup/sign-in, live score and ball feed with socket
+replay, over predictions, leaderboard, fan chat with WebSocket delivery and reconnect
+replay, event commentary, Ask the Match, and server-authorized admin controls. Gemini
+availability is controlled by the backend; an unavailable commentary event does not
+affect the live score or fan chat.

@@ -12,10 +12,18 @@ const {
   onCommentary,
   emitCommentary,
 } = require('../engine/matchEngine');
-const { generateBallCommentary } = require('../services/gemini');
+const gemini = require('../services/gemini');
+const { createCommentaryBatcher } = require('../services/commentaryBatcher');
+const {
+  CHAT_REPLAY_PAGE_SIZE,
+  getChatMessagesAfter,
+  getRecentChatMessages,
+  isValidChatCursor,
+} = require('../services/matchChat');
 
 const MAX_BUFFERED_BYTES = 1024 * 1024; // 1 MB backpressure guard for slow clients
 const HEARTBEAT_INTERVAL_MS = 30000;
+const MAX_BUFFERED_CHAT_MESSAGES = 1000;
 
 function safeSend(client, payloadOrObj) {
   const { ws } = client;
@@ -110,6 +118,40 @@ function parseSubscriptionParams(rawMatchId, rawInnings, rawLastSeq) {
   return { matchId, innings, lastSeq };
 }
 
+function parseChatCursor(rawId, rawCreatedAt) {
+  if ((rawId === undefined || rawId === null || rawId === '')
+    && (rawCreatedAt === undefined || rawCreatedAt === null || rawCreatedAt === '')) {
+    return null;
+  }
+
+  const cursor = {
+    id: typeof rawId === 'string' ? rawId : '',
+    createdAt: new Date(rawCreatedAt),
+  };
+  if (!isValidChatCursor(cursor)) {
+    throw new Error('chatSinceId and chatSinceAt must identify a valid chat message.');
+  }
+  return cursor;
+}
+
+function compareChatMessages(left, right) {
+  const timeDifference = Date.parse(left.createdAt) - Date.parse(right.createdAt);
+  return timeDifference || String(left.id).localeCompare(String(right.id));
+}
+
+function isAfterChatCursor(message, client) {
+  if (!client.lastChatMessageId || !client.lastChatCreatedAt) return true;
+  return compareChatMessages(message, {
+    id: client.lastChatMessageId,
+    createdAt: client.lastChatCreatedAt,
+  }) > 0;
+}
+
+function updateChatCursor(client, message) {
+  client.lastChatMessageId = message.id;
+  client.lastChatCreatedAt = message.createdAt;
+}
+
 /**
  * Attaches the live match WebSocket server to an existing HTTP server at /ws.
  */
@@ -118,6 +160,36 @@ function attachLiveWebSocketServer(httpServer) {
   const matchRooms = new Map(); // matchId -> Set<clientContext>
   let closed = false;
   let lastCommentaryError = null;
+  const commentaryBatcher = createCommentaryBatcher({
+    generateBatch: (balls) => gemini.generateBallCommentaries(balls),
+    onResult: ({ ball, commentary, unavailable, reason }) => {
+      if (unavailable) {
+        emitCommentary({
+          type: 'commentary_unavailable',
+          matchId: ball.matchId,
+          innings: ball.innings,
+          sequenceNumber: ball.sequenceNumber,
+          reason,
+        });
+        return;
+      }
+
+      lastCommentaryError = null;
+      emitCommentary({
+        type: 'commentary',
+        matchId: ball.matchId,
+        innings: ball.innings,
+        sequenceNumber: ball.sequenceNumber,
+        text: commentary,
+      });
+    },
+    onError: (err) => {
+      if (lastCommentaryError !== err.message) {
+        console.error('Ball commentary generation failed:', err.message);
+        lastCommentaryError = err.message;
+      }
+    },
+  });
 
   function removeClientFromRoom(client) {
     if (!client.matchId) return;
@@ -130,10 +202,19 @@ function attachLiveWebSocketServer(httpServer) {
     client.matchId = null;
   }
 
-  async function subscribeClient(client, rawMatchId, rawInnings, rawLastSeq) {
+  async function subscribeClient(
+    client,
+    rawMatchId,
+    rawInnings,
+    rawLastSeq,
+    rawChatSinceId,
+    rawChatSinceAt
+  ) {
     let params;
+    let chatCursor;
     try {
       params = parseSubscriptionParams(rawMatchId, rawInnings, rawLastSeq);
+      chatCursor = parseChatCursor(rawChatSinceId, rawChatSinceAt);
     } catch (err) {
       safeSend(client, { type: 'error', message: err.message });
       return;
@@ -150,7 +231,10 @@ function attachLiveWebSocketServer(httpServer) {
     client.innings = innings;
     client.replaying = true;
     client.buffer = [];
+    client.chatBuffer = [];
     client.lastSentSeq = lastSeq;
+    client.lastChatMessageId = chatCursor?.id || null;
+    client.lastChatCreatedAt = chatCursor?.createdAt?.toISOString() || null;
 
     let room = matchRooms.get(matchId);
     if (!room) {
@@ -190,6 +274,35 @@ function attachLiveWebSocketServer(httpServer) {
         }
       }
 
+      if (client.user?.role === 'fan') {
+        let chatMessages = chatCursor
+          ? await getChatMessagesAfter(matchId, chatCursor)
+          : await getRecentChatMessages(matchId);
+
+        while (true) {
+          for (const message of chatMessages) {
+            if (!isAfterChatCursor(message, client)) continue;
+            const ok = safeSend(client, {
+              type: 'chat_message',
+              ...message,
+            });
+            if (!ok) {
+              removeClientFromRoom(client);
+              client.ws.terminate();
+              return;
+            }
+            updateChatCursor(client, message);
+          }
+
+          if (!chatCursor || chatMessages.length < CHAT_REPLAY_PAGE_SIZE) break;
+          chatCursor = {
+            id: client.lastChatMessageId,
+            createdAt: new Date(client.lastChatCreatedAt),
+          };
+          chatMessages = await getChatMessagesAfter(matchId, chatCursor);
+        }
+      }
+
       // 2. Notify client that historical replay is finished
       safeSend(client, {
         type: 'replay_complete',
@@ -216,7 +329,20 @@ function attachLiveWebSocketServer(httpServer) {
         }
       }
 
+      client.chatBuffer.sort(compareChatMessages);
+      for (const chatEvent of client.chatBuffer) {
+        if (!isAfterChatCursor(chatEvent, client)) continue;
+        const ok = safeSend(client, chatEvent);
+        if (!ok) {
+          removeClientFromRoom(client);
+          client.ws.terminate();
+          return;
+        }
+        updateChatCursor(client, chatEvent);
+      }
+
       client.buffer = [];
+      client.chatBuffer = [];
       client.replaying = false;
     } catch (err) {
       removeClientFromRoom(client);
@@ -226,38 +352,15 @@ function attachLiveWebSocketServer(httpServer) {
         type: 'error',
         message: err.message || 'Failed to subscribe to match.',
       });
+      if (client.ws.readyState === WebSocket.OPEN) {
+        client.ws.close(1011, 'Match replay failed.');
+      }
     }
   }
 
   // Subscribe to matchEngine committed deliveries and fan out to connected clients
   const unsubscribeEngine = onDelivery((event) => {
-    setImmediate(() => {
-      if (closed) return;
-      generateBallCommentary(event.ball)
-        .then((text) => {
-          lastCommentaryError = null;
-          emitCommentary({
-            type: 'commentary',
-            matchId: event.matchId,
-            innings: event.innings,
-            sequenceNumber: event.sequenceNumber,
-            text,
-          });
-        })
-        .catch((err) => {
-          if (lastCommentaryError !== err.message) {
-            console.error('Ball commentary generation failed:', err.message);
-            lastCommentaryError = err.message;
-          }
-          emitCommentary({
-            type: 'commentary_unavailable',
-            matchId: event.matchId,
-            innings: event.innings,
-            sequenceNumber: event.sequenceNumber,
-            reason: 'Commentary is temporarily unavailable.',
-          });
-        });
-    });
+    if (!closed) commentaryBatcher.enqueue(event.ball);
 
     const room = matchRooms.get(event.matchId);
     if (!room || room.size === 0) return;
@@ -330,10 +433,27 @@ function attachLiveWebSocketServer(httpServer) {
 
     const serialized = JSON.stringify(event);
     for (const client of Array.from(room)) {
-      if (client.user?.role !== 'fan' || client.ws.readyState !== WebSocket.OPEN) {
+      if (client.user?.role !== 'fan') continue;
+      if (client.ws.readyState !== WebSocket.OPEN) {
+        removeClientFromRoom(client);
         continue;
       }
-      safeSend(client, serialized);
+      if (client.replaying) {
+        if (client.chatBuffer.length >= MAX_BUFFERED_CHAT_MESSAGES) {
+          removeClientFromRoom(client);
+          client.ws.terminate();
+          continue;
+        }
+        client.chatBuffer.push(event);
+        continue;
+      }
+      if (!isAfterChatCursor(event, client)) continue;
+      if (safeSend(client, serialized)) {
+        updateChatCursor(client, event);
+      } else {
+        removeClientFromRoom(client);
+        client.ws.terminate();
+      }
     }
   });
 
@@ -357,7 +477,10 @@ function attachLiveWebSocketServer(httpServer) {
       innings: 1,
       replaying: false,
       buffer: [],
+      chatBuffer: [],
       lastSentSeq: 0,
+      lastChatMessageId: null,
+      lastChatCreatedAt: null,
       isAlive: true,
     };
 
@@ -399,7 +522,9 @@ function attachLiveWebSocketServer(httpServer) {
         client,
         queryMatchId,
         urlObj.searchParams.get('innings'),
-        querySince
+        querySince,
+        urlObj.searchParams.get('chatSinceId'),
+        urlObj.searchParams.get('chatSinceAt')
       );
     }
 
@@ -414,7 +539,14 @@ function attachLiveWebSocketServer(httpServer) {
 
       if (msg && msg.type === 'subscribe') {
         const msgSince = msg.since !== undefined ? msg.since : msg.lastSeq;
-        await subscribeClient(client, msg.matchId, msg.innings, msgSince);
+        await subscribeClient(
+          client,
+          msg.matchId,
+          msg.innings,
+          msgSince,
+          msg.chatSinceId,
+          msg.chatSinceAt
+        );
       } else {
         safeSend(client, {
           type: 'error',
@@ -438,6 +570,7 @@ function attachLiveWebSocketServer(httpServer) {
 
   wss.on('close', () => {
     closed = true;
+    commentaryBatcher.close();
     clearInterval(heartbeatTimer);
     unsubscribeEngine();
     unsubscribeLeaderboard();
